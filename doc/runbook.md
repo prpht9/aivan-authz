@@ -99,13 +99,16 @@ enrollment code: Q3N2-QA2B-P4BB-FAN9-DTW1-RRXD-2M
 user: chris (id 10)
 origin: aivan-hud.home.arpa
 kind: browser
+label: browser
 record: 9a82a19a-7e53-41d9-8a8f-2a3c0d833be5
 expires_at: 2026-11-14T04:35:59Z
 
 Enter the code at https://aivan-hud.home.arpa/__aivan/enroll within 15m0s. It is shown once.
 ```
 
-The code is 26 Crockford characters with a dash every four.
+The code is 26 Crockford characters with a dash every four. The label is the
+device's name, and it defaults to the kind; `--label laptop` names it something
+else (§2).
 
 ### The square, and the phone
 
@@ -119,6 +122,7 @@ enrollment code: Q3N2-QA2B-P4BB-FAN9-DTW1-RRXD-2M
 user: chris (id 10)
 origin: aivan-hud.home.arpa
 kind: phone
+label: phone
 record: 9a82a19a-7e53-41d9-8a8f-2a3c0d833be5
 expires_at: 2026-11-14T04:35:59Z
 
@@ -175,7 +179,8 @@ exported), signs the claim, and receives a session cookie.
 
 ## 2. Add a device
 
-1. Mint a code (above) for that person, that host, and the kind `browser`.
+1. Mint a code (above) for that person, that host, the kind `browser`, and a
+   label that names this machine.
 2. Open the gated host. With no session the gate sends the browser to
    `/__aivan/login?rd=…`, which mints from a key the browser already holds or
    links to `/__aivan/enroll?rd=…` when it holds none.
@@ -185,17 +190,61 @@ A person who has enrolled this browser before signs in again with the code they
 do not have: the login page re-proves the stored key and lands on the page they
 asked for. Re-enrolling is only for a browser with no key, or a revoked one.
 
-What the operator sees when the person already has a live device of that kind:
+The slot is one live device per person, per host, per kind, **and per label**.
+The label is the device's name, and it is what tells two browsers on one host
+apart; the kind still decides what the device may reach.
+
+`--label` defaults to the kind, so a mint without it is the one-browser case:
+the label is `browser`, and a second browser without a flag wants the slot the
+first one holds and is refused. The refusal names the label and the flag that
+sets a different one; the shape is this, and the command's wording is the
+authority:
 
 ```console
 $ ./authz-admin enroll-new --username chris --origin aivan-hud.home.arpa --kind browser
-enroll-new: user "chris" already has a live browser device on aivan-hud.home.arpa
-(62aa0ecf-c79c-3792-fec6-5dd72c70a5ec); end it with
-`authz-admin revoke --device 62aa0ecf-c79c-3792-fec6-5dd72c70a5ec` before minting another
+enroll-new: user "chris" already has a live browser device labelled "browser" on
+aivan-hud.home.arpa (62aa0ecf-c79c-3792-fec6-5dd72c70a5ec); end it with
+`authz-admin revoke --device 62aa0ecf-c79c-3792-fec6-5dd72c70a5ec`, or mint
+another with --label <name>
 ```
 
-That is deliberate: one live device per person, per host, per kind. A second
-browser on the same host is a revoke-then-enroll, not a second credential.
+A label that is already in use is refused by the same check, with the label in
+the message.
+
+So the second computer is a second code with a different label, and both end up
+live:
+
+```console
+$ ./authz-admin enroll-new --username chris --origin aivan-hud.home.arpa \
+    --kind browser --label desktop
+enrollment code: H4T8-1M2C-9JQA-V7KD-3PXR-WZ5N-BE
+user: chris (id 10)
+origin: aivan-hud.home.arpa
+kind: browser
+label: desktop
+record: 4f1c2b8e-0a77-4b3c-9d21-6c5e8f0a1b23
+expires_at: 2026-11-14T04:35:59Z
+
+$ ./authz-admin enroll-new --username chris --origin aivan-hud.home.arpa \
+    --kind browser --label laptop
+enrollment code: 7DK4-9WQA-2N8E-HJ5V-B3XR-CM6T-PZ
+user: chris (id 10)
+origin: aivan-hud.home.arpa
+kind: browser
+label: laptop
+record: b2e7d5c1-3f49-4a8b-8e6d-1c0f2a7b4d95
+expires_at: 2026-11-14T04:35:59Z
+```
+
+Both codes can be claimed, and once each is, both devices are live at the same
+time. `list-devices` tells them apart by NAME: `desktop` and `laptop` instead
+of `browser` twice. The label is a name, not a kind: both are `browser`, and
+both reach the same things.
+
+The label is fixed at the mint: a label that is wrong is a revoke-then-enroll.
+That revocation is for a **lost key**, not for a second machine. Revoking one
+desktop to enroll the laptop is one computer signed in at a time, and it throws
+away the key on the machine the person is not sitting at.
 
 Codes expire after 15 minutes and can be claimed once. A claim that fails
 (wrong code, expired, already claimed, wrong host) is the same 403 with the same

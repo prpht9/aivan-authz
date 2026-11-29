@@ -66,6 +66,7 @@
   .choice label { font-weight: 600; font-size: .95rem; }
   .choice span { display: grid; }
   .choice small { font-weight: 400; color: var(--muted); }
+  .note { margin: .6rem 0 0; color: var(--muted); font-size: .85rem; }
   button {
     font: inherit;
     font-weight: 600;
@@ -111,6 +112,10 @@
           <small>A key that browser profile keeps and cannot copy out.</small>
         </label>
       </div>
+      <p class="note">
+        The label is the device's name, and whoever minted the code chose it. A
+        second browser needs a second code with a different label.
+      </p>
     </fieldset>
 
     <button id="go" type="submit">Enroll</button>
