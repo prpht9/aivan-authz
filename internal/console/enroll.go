@@ -40,21 +40,32 @@ var ClaimableKinds = []string{KindBrowser, "phone", "tablet", "panel", "tv"}
 const KindBrowser = "browser"
 
 // EnrollOptions is one `authz-admin enroll-new` invocation.
+//
+// Label is the device's name, and it is what makes a second device of one kind
+// possible: the slot a device occupies is (user, origin, kind, label), so one
+// person may hold a laptop browser and a desktop browser on one host. Blank
+// means the kind, which is the one-device-per-slot behaviour every mint had
+// before labels (spec §6.1).
 type EnrollOptions struct {
 	Username string
 	Origin   string
 	Kind     string
+	Label    string
 }
 
 // EnrollResult is what the command prints and what a test asserts. The code is
 // the only copy: only its digest is stored, so it cannot be recovered from the
 // database and there is no --show.
+//
+// Label is the resolved one, not the flag: a blank flag reads back here as the
+// kind, and the printed block and the stored row carry the same string.
 type EnrollResult struct {
 	RecordID string
 	UserID   int64
 	Username string
 	Origin   string
 	Kind     string
+	Label    string
 	Code     string
 	Expires  time.Time
 }
@@ -62,9 +73,13 @@ type EnrollResult struct {
 // Enroll mints one pending enrollment and returns the code exactly once.
 //
 // The operator is explicit here, unlike HTTP: an unknown user, an origin outside
-// AIVAN_HOSTS and a duplicate live device are all refusals with a message and a
-// non-zero exit. Each one closes a way to create a credential nobody meant to
-// create (plan §5.7, spec §6.5).
+// AIVAN_HOSTS, an over-long label and a duplicate live device are all refusals
+// with a message and a non-zero exit. Each one closes a way to create a
+// credential nobody meant to create (plan §5.7, spec §6.5).
+//
+// The label is resolved and bounded before the transaction opens, so a typo is
+// an error that leaves nothing behind rather than a statement the database
+// refuses.
 func Enroll(ctx context.Context, pool *pgxpool.Pool, o EnrollOptions, hosts []string, operator string) (EnrollResult, error) {
 	var out EnrollResult
 
@@ -74,6 +89,11 @@ func Enroll(ctx context.Context, pool *pgxpool.Pool, o EnrollOptions, hosts []st
 	if err := normaliseKind(o.Kind, &o.Kind); err != nil {
 		return out, err
 	}
+	label, err := normaliseLabel(o.Label, o.Kind)
+	if err != nil {
+		return out, err
+	}
+	out.Label = label
 	// The origin is one of the hosts the gate serves, so a typo is refused here
 	// rather than producing a record whose every claim is an origin mismatch.
 	if o.Origin == "" {
@@ -120,18 +140,19 @@ func Enroll(ctx context.Context, pool *pgxpool.Pool, o EnrollOptions, hosts []st
 		return out, err
 	}
 
-	// A live device of this kind means the person can already sign in on this
-	// origin; another code would be a second way to hold the same slot, and the
-	// partial unique index would refuse the claim at the end anyway.
+	// A live device in this slot means the person can already sign in on this
+	// origin under this label; another code would be a second way to hold one
+	// slot, and the partial unique index would refuse the claim at the end
+	// anyway. The label is part of the slot, so a different label is a free one.
 	var existingDevice string
 	err = tx.QueryRow(ctx, `
 select id::text from authz.devices
- where user_id = $1 and origin = $2 and kind = $3 and revoked_at is null`,
-		out.UserID, o.Origin, o.Kind).Scan(&existingDevice)
+ where user_id = $1 and origin = $2 and kind = $3 and name = $4 and revoked_at is null`,
+		out.UserID, o.Origin, o.Kind, out.Label).Scan(&existingDevice)
 	if err == nil {
-		return out, fmt.Errorf("user %q already has a live %s device on %s (%s); "+
-			"end it with `authz-admin revoke --device %s` before minting another",
-			out.Username, o.Kind, o.Origin, existingDevice, existingDevice)
+		return out, fmt.Errorf("user %q already has a live %s device labelled %q on %s (%s); "+
+			"end it with `authz-admin revoke --device %s`, or mint another with --label <name>",
+			out.Username, o.Kind, out.Label, o.Origin, existingDevice, existingDevice)
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return out, err
@@ -143,13 +164,14 @@ select id::text from authz.devices
 	var liveExpiry time.Time
 	err = tx.QueryRow(ctx, `
 select id::text, expires_at from authz.pending_enrollments
- where user_id = $1 and origin = $2 and kind = $3
+ where user_id = $1 and origin = $2 and kind = $3 and name = $4
    and claimed_at is null and expires_at > now()`,
-		out.UserID, o.Origin, o.Kind).Scan(&liveID, &liveExpiry)
+		out.UserID, o.Origin, o.Kind, out.Label).Scan(&liveID, &liveExpiry)
 	if err == nil {
-		return out, fmt.Errorf("an unclaimed enrollment already exists for user %q on %s (%s), expiring %s; "+
-			"wait for it to expire or revoke the record before minting another",
-			out.Username, o.Origin, liveID, liveExpiry.UTC().Format(time.RFC3339))
+		return out, fmt.Errorf("an unclaimed enrollment already exists for user %q on %s labelled %q (%s), "+
+			"expiring %s; wait for it to expire or revoke the record before minting another, "+
+			"or mint another with --label <name>",
+			out.Username, o.Origin, out.Label, liveID, liveExpiry.UTC().Format(time.RFC3339))
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return out, err
@@ -160,18 +182,20 @@ select id::text, expires_at from authz.pending_enrollments
 	// guard without making an operator wait for a sweep.
 	if _, err := tx.Exec(ctx, `
 delete from authz.pending_enrollments
- where user_id = $1 and origin = $2 and kind = $3
+ where user_id = $1 and origin = $2 and kind = $3 and name = $4
    and claimed_at is null and expires_at <= now()`,
-		out.UserID, o.Origin, o.Kind); err != nil {
+		out.UserID, o.Origin, o.Kind, out.Label); err != nil {
 		return out, err
 	}
 
 	var expiry time.Time
+	// The name column has no default (202611280100 drops it), so the insert
+	// names it: a row without one is a constraint error, not a silent slot.
 	if err := tx.QueryRow(ctx, `
-insert into authz.pending_enrollments (user_id, origin, kind, code_hash, expires_at)
-values ($1, $2, $3, $4, now() + $5)
+insert into authz.pending_enrollments (user_id, origin, kind, name, code_hash, expires_at)
+values ($1, $2, $3, $4, $5, now() + $6)
 returning id::text, expires_at`,
-		out.UserID, o.Origin, o.Kind, hash[:],
+		out.UserID, o.Origin, o.Kind, out.Label, hash[:],
 		pgtype.Interval{Microseconds: EnrollTTL.Microseconds(), Valid: true},
 	).Scan(&out.RecordID, &expiry); err != nil {
 		// The partial index is the guard when two operators run at once.
@@ -215,9 +239,9 @@ func WriteEnrollQR(w io.Writer, r EnrollResult, style QRStyle) error {
 	if _, err := fmt.Fprintf(w, "enrollment code: %s\n", r.Code); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "user: %s (id %d)\norigin: %s\nkind: %s\nrecord: %s\nexpires_at: %s\n\n"+
+	if _, err := fmt.Fprintf(w, "user: %s (id %d)\norigin: %s\nkind: %s\nlabel: %s\nrecord: %s\nexpires_at: %s\n\n"+
 		"Enter the code at https://%s/__aivan/enroll within %s. It is shown once.\n",
-		r.Username, r.UserID, r.Origin, r.Kind, r.RecordID,
+		r.Username, r.UserID, r.Origin, r.Kind, r.Label, r.RecordID,
 		r.Expires.UTC().Format(time.RFC3339), r.Origin, time.Until(r.Expires).Round(time.Minute)); err != nil {
 		return err
 	}
@@ -271,6 +295,35 @@ func normaliseKind(raw string, out *string) error {
 		}
 	}
 	return fmt.Errorf("--kind must be %s, not %q", strings.Join(ClaimableKinds, ", "), raw)
+}
+
+// LabelLimit is the longest label a mint accepts. The label is a name a person
+// reads on a device list, so a longer one is a typo rather than a design
+// (spec §10.3). The Ruby mint uses the same number; the two implementations
+// must refuse the same inputs.
+const LabelLimit = 64
+
+// normaliseLabel applies the default and bounds the label, so a blank or
+// over-long one is a console error rather than a row the database refuses.
+//
+// A blank label is the kind: that is the slot every mint occupied before labels,
+// so `enroll-new --kind browser` behaves exactly as it did (spec §6.1). The
+// length is counted in runes, because the limit is about what fits a column in
+// a device list rather than about bytes.
+//
+// The over-long message is byte-identical to Galaxy::Enrollment's in aivan-hud
+// (plan §8 item 3): it is facts about the label, not about this door, so the two
+// front doors say the same thing. The duplicate refusals are worded per door
+// because each names its own way out, but they agree on the facts and the limit.
+func normaliseLabel(raw, kind string) (string, error) {
+	label := strings.TrimSpace(raw)
+	if label == "" {
+		return kind, nil
+	}
+	if n := len([]rune(label)); n > LabelLimit {
+		return "", fmt.Errorf("a label may be at most %d characters; this one is %d", LabelLimit, n)
+	}
+	return label, nil
 }
 
 func contains(list []string, want string) bool {

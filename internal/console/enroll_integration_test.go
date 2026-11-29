@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -145,8 +146,10 @@ func TestEnrollRefusesAnOriginOutsideHosts(t *testing.T) {
 	}
 }
 
-// TestEnrollRefusesALiveDevice: one browser device per origin already exists,
-// which is the partial unique index's rule surfaced as an operator message.
+// TestEnrollRefusesALiveDevice: a browser device in this slot already exists,
+// which is the partial unique index's rule surfaced as an operator message. The
+// message has to name the label and the flag, because a different label is the
+// way out and the operator may not know the slot has four columns.
 func TestEnrollRefusesALiveDevice(t *testing.T) {
 	f := setup(t)
 	_, err := console.Enroll(context.Background(), f.op, console.EnrollOptions{
@@ -155,10 +158,123 @@ func TestEnrollRefusesALiveDevice(t *testing.T) {
 	if err == nil {
 		t.Fatal("Enroll minted a code for a person who already has a browser device")
 	}
-	for _, want := range []string{"already has a live browser device", "authz-admin revoke --device"} {
+	for _, want := range []string{
+		"already has a live browser device", `labelled "browser"`,
+		"authz-admin revoke --device", "--label",
+	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not name %q", err, want)
 		}
+	}
+}
+
+// TestEnrollASecondBrowserNeedsALabel is the whole point of the change: one
+// person holds a laptop browser and a desktop browser on one origin, and the
+// second mint is refused until it is given a label the first does not hold.
+func TestEnrollASecondBrowserNeedsALabel(t *testing.T) {
+	f := setup(t)
+	clearDevices(t, f)
+
+	laptop, err := console.Enroll(context.Background(), f.op, console.EnrollOptions{
+		Username: "alice", Origin: "aivan-hud.home.arpa", Kind: "browser", Label: "laptop",
+	}, hudHosts, "operator")
+	if err != nil {
+		t.Fatalf("mint laptop: %v", err)
+	}
+	if laptop.Label != "laptop" {
+		t.Errorf("result label = %q, want laptop", laptop.Label)
+	}
+
+	// The same slot again is refused, and the refusal names the label rather
+	// than leaving the operator to read a constraint error.
+	_, err = console.Enroll(context.Background(), f.op, console.EnrollOptions{
+		Username: "alice", Origin: "aivan-hud.home.arpa", Kind: "browser", Label: "laptop",
+	}, hudHosts, "operator")
+	if err == nil {
+		t.Fatal("a second live code was minted for one label")
+	}
+	if !strings.Contains(err.Error(), `"laptop"`) {
+		t.Errorf("error %q does not name the label", err)
+	}
+
+	// A different label is a different slot, so it is minted.
+	desktop, err := console.Enroll(context.Background(), f.op, console.EnrollOptions{
+		Username: "alice", Origin: "aivan-hud.home.arpa", Kind: "browser", Label: "desktop",
+	}, hudHosts, "operator")
+	if err != nil {
+		t.Fatalf("mint desktop beside laptop: %v", err)
+	}
+
+	var labels int
+	if err := f.op.QueryRow(context.Background(), `
+select count(distinct name) from authz.pending_enrollments
+ where user_id = 1 and claimed_at is null and expires_at > now()`).Scan(&labels); err != nil {
+		t.Fatalf("count labels: %v", err)
+	}
+	if labels != 2 {
+		t.Fatalf("live records hold %d labels, want 2 (laptop %s, desktop %s)",
+			labels, laptop.RecordID, desktop.RecordID)
+	}
+}
+
+// TestEnrollRefusesALabelOverTheLimit: a label that would not fit a device list
+// is a typo, and it is refused before the transaction opens, so nothing is left
+// behind for the operator to clean up.
+func TestEnrollRefusesALabelOverTheLimit(t *testing.T) {
+	f := setup(t)
+	clearDevices(t, f)
+
+	long := strings.Repeat("x", console.LabelLimit+1)
+	_, err := console.Enroll(context.Background(), f.op, console.EnrollOptions{
+		Username: "alice", Origin: "aivan-hud.home.arpa", Kind: "browser", Label: long,
+	}, hudHosts, "operator")
+	if err == nil {
+		t.Fatalf("%d-character label was accepted", len(long))
+	}
+	// The facts, and the same sentence Galaxy::Enrollment raises (plan §8 item 3):
+	// the two front doors must refuse the same input the same way.
+	for _, want := range []string{"a label may be at most", strconv.Itoa(console.LabelLimit)} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+
+	// "Before the database is touched" is checked by its observable: no record
+	// for this user exists at all, so no insert ran and nothing was rolled back
+	// into a row.
+	var rows int
+	if err := f.op.QueryRow(context.Background(),
+		`select count(*) from authz.pending_enrollments where user_id = 1`).Scan(&rows); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("%d pending records exist, want 0", rows)
+	}
+}
+
+// TestEnrollAnEmptyLabelIsTheKind: the default is today's behaviour, so a mint
+// with no label writes the kind into the slot and reads back as the kind.
+func TestEnrollAnEmptyLabelIsTheKind(t *testing.T) {
+	f := setup(t)
+	clearDevices(t, f)
+
+	res, err := console.Enroll(context.Background(), f.op, console.EnrollOptions{
+		Username: "alice", Origin: "aivan-hud.home.arpa", Kind: "browser", Label: "   ",
+	}, hudHosts, "operator")
+	if err != nil {
+		t.Fatalf("Enroll: %v", err)
+	}
+	if res.Label != "browser" {
+		t.Errorf("result label = %q, want the kind", res.Label)
+	}
+
+	var stored string
+	if err := f.op.QueryRow(context.Background(),
+		`select name from authz.pending_enrollments where id = $1`, res.RecordID).Scan(&stored); err != nil {
+		t.Fatalf("read record: %v", err)
+	}
+	if stored != "browser" {
+		t.Errorf("record name = %q, want the kind", stored)
 	}
 }
 
@@ -270,13 +386,14 @@ func TestEnrollRefusesAKindTheColumnDoesNotHave(t *testing.T) {
 	}
 }
 
-// TestWriteEnrollPrintsTheCodeOnce: the printed block carries the code first,
-// and there is no second path that prints it.
+// TestWriteEnrollPrintsTheCodeOnce: the printed block carries the code first and
+// the resolved label beside the kind, and there is no second path that prints
+// the code.
 func TestWriteEnrollPrintsTheCodeOnce(t *testing.T) {
 	f := setup(t)
 	clearDevices(t, f)
 	res, err := console.Enroll(context.Background(), f.op, console.EnrollOptions{
-		Username: "alice", Origin: "aivan-hud.home.arpa",
+		Username: "alice", Origin: "aivan-hud.home.arpa", Label: "laptop",
 	}, hudHosts, "operator")
 	if err != nil {
 		t.Fatalf("Enroll: %v", err)
@@ -294,6 +411,11 @@ func TestWriteEnrollPrintsTheCodeOnce(t *testing.T) {
 	}
 	if !strings.HasPrefix(text, "enrollment code: ") {
 		t.Errorf("first line is %q", strings.SplitN(text, "\n", 2)[0])
+	}
+	// The label is printed after the kind and before the record, which is the
+	// order the plan's own sample output uses.
+	if !strings.Contains(text, "\nkind: browser\nlabel: laptop\nrecord: ") {
+		t.Errorf("output does not print the label between kind and record:\n%s", text)
 	}
 	if !strings.Contains(text, "/__aivan/enroll") {
 		t.Error("output does not say where to enter the code")

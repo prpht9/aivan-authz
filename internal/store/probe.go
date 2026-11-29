@@ -230,11 +230,13 @@ insert into authz.services (name, public_key, alg) values ('privilege-probe', '\
 	{
 		// Enrollment is spendable only through the definer function; a direct
 		// insert into pending_enrollments would be minting without an operator.
+		// The statement supplies the name the slot now has, so the denial it
+		// measures is the grant rather than the not-null constraint.
 		what: "can insert into authz.pending_enrollments",
 		run: func(ctx context.Context, tx pgx.Tx) error {
 			_, err := tx.Exec(ctx, `
-insert into authz.pending_enrollments (user_id, origin, kind, code_hash, expires_at)
-values (-1, 'probe', 'browser', '\x00', now() + interval '1 minute')`)
+insert into authz.pending_enrollments (user_id, origin, kind, name, code_hash, expires_at)
+values (-1, 'probe', 'browser', 'probe', '\x00', now() + interval '1 minute')`)
 			return err
 		},
 	},

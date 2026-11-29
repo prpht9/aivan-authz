@@ -429,8 +429,8 @@ func insertPendingRecord(t *testing.T, super, username, kind string) string {
 	var id string
 	code := proof.SHA256Sum([]byte("unused-" + username + "-" + kind + time.Now().String()))
 	if err := connectScan(t, super, `
-insert into authz.pending_enrollments (user_id, origin, kind, code_hash, expires_at)
-select u.id, 'aivan-hud.home.arpa', $2, $3, now() + interval '15 minutes'
+insert into authz.pending_enrollments (user_id, origin, kind, name, code_hash, expires_at)
+select u.id, 'aivan-hud.home.arpa', $2, $2, $3, now() + interval '15 minutes'
   from public.users u where u.username = $1
 returning id::text`, []any{username, kind, code[:]}, &id); err != nil {
 		t.Fatalf("insert pending record: %v", err)

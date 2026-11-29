@@ -79,14 +79,17 @@ func setup(t *testing.T) fixture {
 	return f
 }
 
+// insertDevice writes a device whose label is its kind. That is the slot a mint
+// with no --label claims, so a fixture device occupies it: a test that expects a
+// live browser to refuse a default mint is testing the slot, not the fixture.
 func insertDevice(t *testing.T, super string, userID int64, origin, kind string) [16]byte {
 	t.Helper()
 	var id [16]byte
 	copy(id[:], fmt.Sprintf("%-16s", kind))
 	harness.Exec(t, super, fmt.Sprintf(`
 		insert into authz.devices (id, user_id, origin, name, kind, public_key, alg)
-		values ('%s', %d, '%s', 'test', '%s', decode('00', 'hex'), 'ed25519')`,
-		proof.FormatDeviceID(id), userID, origin, kind))
+		values ('%s', %d, '%s', '%s', '%s', decode('00', 'hex'), 'ed25519')`,
+		proof.FormatDeviceID(id), userID, origin, kind, kind))
 	return id
 }
 

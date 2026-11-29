@@ -104,9 +104,14 @@ func sha256Of(t *testing.T, message string) []byte {
 // mint inserts a pending enrollment and returns the code in its display form.
 // The caller chooses the TTL, so an expired record is a negative interval rather
 // than a sleep.
+//
+// The record's name is its kind, which is the label a default mint writes and
+// the one the claim copies onto the device. A caller that wants a labelled
+// record needs a different helper: none does, because the label is not on the
+// claim wire and nothing the gate does reads it.
 func (e *env) mintPending(userID int64, origin, kind string, ttl time.Duration) string {
 	e.t.Helper()
-	// One live record per (user, origin, kind) is the point of the partial
+	// One live record per (user, origin, kind, name) is the point of the partial
 	// index, so a second mint for the same slot would be refused. A caller that
 	// wants another record passes a different slot.
 	harness.Exec(e.t, e.super, fmt.Sprintf(`
@@ -121,9 +126,33 @@ func (e *env) mintPending(userID int64, origin, kind string, ttl time.Duration) 
 	hash := proof.SHA256Sum([]byte(proof.NormalizeEnrollCode(code)))
 
 	harness.Exec(e.t, e.super, fmt.Sprintf(`
-		insert into authz.pending_enrollments (user_id, origin, kind, code_hash, expires_at)
-		values (%d, '%s', '%s', decode('%x', 'hex'), now() + interval '%d seconds')`,
-		userID, origin, kind, hash[:], int64(ttl.Seconds())))
+		insert into authz.pending_enrollments (user_id, origin, kind, name, code_hash, expires_at)
+		values (%d, '%s', '%s', '%s', decode('%x', 'hex'), now() + interval '%d seconds')`,
+		userID, origin, kind, kind, hash[:], int64(ttl.Seconds())))
+	return code
+}
+
+// mintPendingLabel is mintPending with the record's name chosen rather than
+// taken from the kind. The label is never on the claim wire: it lives on the
+// pending row, and the claim copies it (doc/spec-enrollment-labels.md §6.3), so
+// a test that wants a labelled device writes the record a labelled mint would.
+func (e *env) mintPendingLabel(userID int64, origin, kind, label string, ttl time.Duration) string {
+	e.t.Helper()
+	harness.Exec(e.t, e.super, fmt.Sprintf(`
+		delete from authz.pending_enrollments
+		 where user_id = %d and origin = '%s' and kind = '%s' and name = '%s'
+		   and claimed_at is null`,
+		userID, origin, kind, label))
+	var raw [proof.EnrollCodeBytes]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		e.t.Fatalf("code entropy: %v", err)
+	}
+	code := proof.EncodeEnrollCode(raw[:])
+	hash := proof.SHA256Sum([]byte(proof.NormalizeEnrollCode(code)))
+	harness.Exec(e.t, e.super, fmt.Sprintf(`
+		insert into authz.pending_enrollments (user_id, origin, kind, name, code_hash, expires_at)
+		values (%d, '%s', '%s', '%s', decode('%x', 'hex'), now() + interval '%d seconds')`,
+		userID, origin, kind, label, hash[:], int64(ttl.Seconds())))
 	return code
 }
 
@@ -389,6 +418,63 @@ func TestClaimOnAHostWithoutTheEnrollmentClassIsRefused(t *testing.T) {
 	}
 	if _, claimed, _ := e.pendingRecord(code); claimed != nil {
 		t.Fatal("the misconfigured host consumed the record")
+	}
+}
+
+// TestS11TheClaimCopiesTheLabel extends S11 to the fourth column of the slot.
+// The device's name is the pending record's, never the request's: the claim has
+// no field for it, and two browsers for one person on one host claim cleanly
+// because their records carry different labels
+// (doc/spec-enrollment-labels.md §4, §7 invariant 4).
+func TestS11TheClaimCopiesTheLabel(t *testing.T) {
+	e := newEnv(t)
+	e.seedUsers()
+
+	for _, label := range []string{"laptop", "desktop"} {
+		code := e.mintPendingLabel(userAlice, testHost, "browser", label, 15*time.Minute)
+		c := newClaimant(t, "ed25519")
+		r := e.claim(claimFor(t, code, c))
+		if r.Status != http.StatusCreated {
+			t.Fatalf("claim %q: status = %d %q, want 201", label, r.Status, r.Body)
+		}
+
+		var out struct {
+			DeviceID string `json:"device_id"`
+		}
+		if err := json.Unmarshal([]byte(r.Body), &out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		// Read as the harness's superuser: the gate holds no grant on `name`
+		// (doc/schema-ownership.md §4), because the definer function copies it
+		// and the gate never reads the column. That refusal is itself the design,
+		// so this assertion cannot run on the gate's own pool.
+		deviceID, err := proof.ParseDeviceID(out.DeviceID)
+		if err != nil {
+			t.Fatalf("device id %q: %v", out.DeviceID, err)
+		}
+		var name string
+		err = e.admin.QueryRow(context.Background(),
+			`select name from authz.devices where id = $1`,
+			proof.FormatDeviceID(deviceID)).Scan(&name)
+		if err != nil {
+			t.Fatalf("read device name: %v", err)
+		}
+		if name != label {
+			t.Fatalf("device name = %q, want the record's label %q", name, label)
+		}
+	}
+
+	// Both live: the slot is four columns, so the second claim did not have to
+	// wait for the first to be revoked.
+	var live int
+	if err := e.admin.QueryRow(context.Background(),
+		`select count(*) from authz.devices
+		  where user_id = $1 and origin = $2 and kind = 'browser' and revoked_at is null`,
+		userAlice, testHost).Scan(&live); err != nil {
+		t.Fatalf("count live browsers: %v", err)
+	}
+	if live != 2 {
+		t.Fatalf("live browsers = %d, want 2 labelled ones", live)
 	}
 }
 

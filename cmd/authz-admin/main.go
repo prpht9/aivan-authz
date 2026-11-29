@@ -6,7 +6,8 @@
 //
 // Subcommands:
 //
-//	enroll-new    mint a one-time enrollment code, printed once; --register-relay
+//	enroll-new    mint a one-time enrollment code, printed once; --label names the
+//	              device, so one person may hold two browsers; --register-relay
 //	              also registers the claimed phone with aivan-approval
 //	list-devices  list a person's devices
 //	revoke        revoke a device and every session it holds
@@ -89,9 +90,12 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage: authz-admin <command>
 
 commands:
-  enroll-new --username <name> --origin <host> --kind <kind> [--qr auto|blocks|ascii|none]
-             [--register-relay]
+  enroll-new --username <name> --origin <host> --kind <kind> [--label <name>]
+             [--qr auto|blocks|ascii|none] [--register-relay]
                                  mint a one-time enrollment code, printed once;
+                                 --label names this device within its kind, so
+                                 one person may hold two browsers on one origin;
+                                 it defaults to the kind
                                  --qr also draws a square a phone can scan
                                  (default auto: a square at a terminal, none when
                                  the output is redirected)
@@ -171,6 +175,11 @@ func listDevices(out io.Writer, args []string) error {
 // is validated against AIVAN_HOSTS here, so the console and the gate agree on
 // the set of hosts a record can name.
 //
+// --label names the device within its kind, and it defaults to the kind. The
+// slot a device occupies is (user, origin, kind, label), so a second browser on
+// one host is a second code with a different label; without one, the person's
+// live browser of that kind is the slot the mint refuses.
+//
 // --qr draws the enrollment URL as a square a phone can scan. It is a display
 // of the same code, not a second copy: the text block is unchanged and the
 // digest is still all the database holds.
@@ -182,7 +191,7 @@ func listDevices(out io.Writer, args []string) error {
 // after the claim, and the record it reads is the one the code names.
 func enrollNew(out io.Writer, args []string) error {
 	opts, err := parseFlagsWith(args,
-		[]string{"--username", "--origin", "--kind", "--qr", "--dir", "--name"},
+		[]string{"--username", "--origin", "--kind", "--label", "--qr", "--dir", "--name"},
 		[]string{"--register-relay"})
 	if err != nil {
 		return err
@@ -206,7 +215,7 @@ func enrollNew(out io.Writer, args []string) error {
 
 	origin, ok := opts["--origin"]
 	if !ok || strings.TrimSpace(origin) == "" {
-		return errors.New("usage: enroll-new --username <name> --origin <host> --kind <kind> [--qr auto|blocks|ascii|none] [--register-relay]")
+		return errors.New("usage: enroll-new --username <name> --origin <host> --kind <kind> [--label <name>] [--qr auto|blocks|ascii|none] [--register-relay]")
 	}
 	hosts, err := config.ParseHosts(os.Getenv("AIVAN_HOSTS"))
 	if err != nil {
@@ -226,6 +235,7 @@ func enrollNew(out io.Writer, args []string) error {
 		Username: opts["--username"],
 		Origin:   strings.ToLower(strings.TrimSpace(origin)),
 		Kind:     opts["--kind"],
+		Label:    opts["--label"],
 	}, hosts, console.OperatorName())
 	if err != nil {
 		return fmt.Errorf("enroll-new: %w", err)

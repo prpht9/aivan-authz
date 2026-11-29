@@ -180,6 +180,7 @@ func TestWriteEnrollQRLeavesTheTextAlone(t *testing.T) {
 		Username: "chris",
 		Origin:   "aivan-hud.home.arpa",
 		Kind:     "phone",
+		Label:    "pixel",
 		Code:     "Q3N2-QA2B-P4BB-FAN9-DTW1-RRXD-2M",
 		Expires:  time.Now().Add(15 * time.Minute),
 	}
@@ -210,5 +211,8 @@ func TestWriteEnrollQRLeavesTheTextAlone(t *testing.T) {
 	}
 	if !strings.HasPrefix(withQR.String(), plain.String()) {
 		t.Fatal("the square changed the text that precedes it")
+	}
+	if n := strings.Count(withQR.String(), "label: pixel\n"); n != 1 {
+		t.Fatalf("the label appears %d times, want once beside the kind", n)
 	}
 }

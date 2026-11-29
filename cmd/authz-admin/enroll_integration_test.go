@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"rsc.io/qr"
 
+	"github.com/chris/aivan-authz/internal/console"
 	"github.com/chris/aivan-authz/internal/gate"
 	"github.com/chris/aivan-authz/internal/proof"
 	"github.com/chris/aivan-authz/test/harness"
@@ -122,6 +123,81 @@ func TestEnrollNewPrintsACodeOnce(t *testing.T) {
 	}
 	if strings.Contains(out, "--show") {
 		t.Error("output mentions a --show flag")
+	}
+}
+
+// TestEnrollNewLabelMintsASecondBrowser is acceptance 1 and 2 through the real
+// binary: the slot is (user, origin, kind, label), so a second browser with a
+// different label is minted while the first is live, and the same command with
+// no label is refused with the label and the flag named in the message.
+func TestEnrollNewLabelMintsASecondBrowser(t *testing.T) {
+	_, _, super := harness.Setup(t)
+	seedOneUser(t, super, "alice")
+	env := enrollEnv(t, harness.Operator(t, super))
+
+	first := []string{"enroll-new", "--username", "alice", "--origin", "aivan-hud.home.arpa",
+		"--kind", "browser"}
+	if code, out := runConsole(t, env, first...); code != 0 {
+		t.Fatalf("first mint exit = %d; output: %s", code, out)
+	}
+	// Claim the first code, so the refusal is about a live device rather than
+	// an unclaimed record.
+	harness.Exec(t, super, `
+		select authz.enroll_device(gen_random_uuid(), code_hash, origin, 'ed25519', decode('00', 'hex'))
+		  from authz.pending_enrollments where claimed_at is null`)
+
+	labelled := append(append([]string{}, first...), "--label", "laptop")
+	code, out := runConsole(t, env, labelled...)
+	if code != 0 {
+		t.Fatalf("second browser with --label exit = %d; output: %s", code, out)
+	}
+	if !strings.Contains(out, "\nlabel: laptop\n") {
+		t.Errorf("the printed block does not carry the label:\n%s", out)
+	}
+	if n := strings.Count(out, "\nlabel: "); n != 1 {
+		t.Errorf("the block prints the label %d times, want once", n)
+	}
+
+	code, out = runConsole(t, env, first...)
+	if code == 0 {
+		t.Fatalf("a bare mint was accepted while the browser device was live; output: %s", out)
+	}
+	for _, want := range []string{`labelled "browser"`, "--label"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the refusal does not name %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "enrollment code: ") {
+		t.Errorf("a refused command printed a code:\n%s", out)
+	}
+}
+
+// TestEnrollNewRefusesALabelOverTheLimit: a 65-character label is a refusal with
+// the limit in it, before anything is written.
+func TestEnrollNewRefusesALabelOverTheLimit(t *testing.T) {
+	_, _, super := harness.Setup(t)
+	seedOneUser(t, super, "alice")
+
+	code, out := runConsole(t, enrollEnv(t, harness.Operator(t, super)),
+		"enroll-new", "--username", "alice", "--origin", "aivan-hud.home.arpa",
+		"--label", strings.Repeat("x", console.LabelLimit+1))
+	if code == 0 {
+		t.Fatalf("an over-long label was accepted; output: %s", out)
+	}
+	if !strings.Contains(out, "a label may be at most 64 characters") {
+		t.Errorf("the refusal does not name the limit:\n%s", out)
+	}
+	if strings.Contains(out, "enrollment code: ") {
+		t.Errorf("a refused command minted a code:\n%s", out)
+	}
+
+	var rows int
+	if err := connectScan(t, super, `
+select count(*) from authz.pending_enrollments where user_id = 1`, nil, &rows); err != nil {
+		t.Fatalf("count pending records: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("%d pending records exist after a refused mint, want 0", rows)
 	}
 }
 
