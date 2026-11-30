@@ -32,9 +32,12 @@ containing only the gate; `TestGateBinaryHasNoAdminCommands` and
 | `rake deploy` | `push`, then applies `deploy/k8s.yaml`, rolls the Deployment, and verifies the running bytes |
 | `rake deploy:apply` | applies the manifest only, for a policy or env change (`DRY_RUN=1` validates) |
 | `rake deploy:verify` | read-only: the ready pod runs the image the registry serves, and that image was built from `HEAD` |
+| `rake render:check` | renders the manifest for live and for an instance, and asserts both (no cluster) |
 
-`AIVAN_NS` names the namespace (default `hermes-agent`); `IMAGE` overrides the
-tag. `deploy` refuses to apply when a Secret the manifest mounts is absent,
+`AIVAN_NS`, `HUD_HOST` and `DB_NS` render the manifest (defaults `hermes-agent`,
+`aivan-hud.home.arpa`, `aivan-core`), and `rake render:check` asserts both the
+live render and an instance one without a cluster; `IMAGE` overrides the tag.
+`deploy` refuses to apply when a Secret the manifest mounts is absent,
 because the pod would sit pending on the mount. The purge CronJob is not in this
 manifest; it lives in aivan-hud's chart with the schema it reads.
 

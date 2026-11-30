@@ -18,14 +18,28 @@ require "tmpdir"
 #   rake deploy:apply   # manifest only, for a policy change
 #   rake deploy:verify  # read-only: is the pod running the image the registry serves, built from HEAD?
 #
-# AIVAN_NS names the namespace. The default is hermes-agent, the install this
-# cluster runs; doc/runbook.md exports the same value. IMAGE comes from
-# build.rake and stays overridable there.
+# Three variables render the manifest, each defaulted to the install this
+# cluster runs today, so `rake deploy` with no env is byte-identical to the
+# apply it made before they existed. doc/runbook.md exports the same values.
+#
+#   AIVAN_NS   the namespace holding aivan-hud and aivan-authz   (hermes-agent)
+#   HUD_HOST   the host the policy gates, and AIVAN_HOSTS        (aivan-hud.home.arpa)
+#   DB_NS      the namespace holding the Postgres cluster        (aivan-core)
+#
+# IMAGE comes from build.rake and stays overridable there.
 module AuthzDeploy
   MANIFEST   = File.expand_path("../deploy/k8s.yaml", __dir__)
   REPO_ROOT  = File.expand_path("..", __dir__)
   DEPLOYMENT = "aivan-authz"
   SELECTOR   = "app=aivan-authz"
+
+  # The manifest's placeholders, and what each means when the shell names none.
+  # One table so the defaults a reader sees here are the ones a render uses.
+  PLACEHOLDERS = {
+    "AIVAN_NS" => "hermes-agent",
+    "HUD_HOST" => "aivan-hud.home.arpa",
+    "DB_NS"    => "aivan-core"
+  }.freeze
 
   # The house registry serves plain HTTP on :5000. A registry behind TLS needs
   # REGISTRY_SCHEME=https.
@@ -42,8 +56,15 @@ module AuthzDeploy
 
   module_function
 
+  # The three values, read at each use so a caller that sets one after loading
+  # the file is honoured, which is what the check task and a task invoked from
+  # another process both rely on.
+  def placeholder_values
+    PLACEHOLDERS.to_h { |name, default| [name, ENV.fetch(name, default)] }
+  end
+
   def namespace
-    ENV.fetch("AIVAN_NS", "hermes-agent")
+    placeholder_values.fetch("AIVAN_NS")
   end
 
   # DRY_RUN=1 renders and validates the manifest against the API server without
@@ -89,19 +110,30 @@ module AuthzDeploy
     "sha256:#{Digest::SHA256.hexdigest(body)}"
   end
 
+  # Substituted in Ruby rather than with envsubst, as aivan-hud's routing
+  # manifest is: the table above is then the whole list of names this file may
+  # use, and a name outside it is a refusal here rather than an envsubst that
+  # blanks it and an apply into a namespace spelled "${AIVAN_NS}".
+  #
+  # A placeholder inside a YAML flow mapping — `{ key: "${X}" }` — has to be
+  # quoted for the file to parse as YAML on its own, which `rake render:check`
+  # and any reader of the file off disk depend on. The quotes are the file's,
+  # not the object's, so they go with the substitution: the rendered text is
+  # what the unquoted placeholder would have produced.
   def rendered_manifest
-    out, err, status = Open3.capture3(
-      "envsubst", "${AIVAN_NS}", stdin_data: File.read(MANIFEST)
-    )
-    abort "envsubst failed on #{MANIFEST}: #{err.strip}" unless status.success?
+    values = placeholder_values
+    out = File.read(MANIFEST)
+              .gsub(/"(\$\{[A-Za-z_][A-Za-z0-9_]*\})"/) do
+                name = Regexp.last_match(1)
+                values.fetch(name[2..-2], name)
+              end
+              .gsub(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/) { |name| values.fetch(name[2..-2], name) }
 
-    # The restriction above leaves the example commands in the header's comments
-    # alone. An unsubstituted namespace in an object would be a silent apply into
-    # a namespace literally named "${AIVAN_NS}".
-    if out.include?("${AIVAN_NS}")
-      abort "#{MANIFEST} still contains ${AIVAN_NS} after rendering"
-    end
-    out
+    leftovers = out.scan(/\$\{[^}]*\}/).uniq
+    return out if leftovers.empty?
+
+    abort "#{MANIFEST} still contains #{leftovers.join(', ')} after rendering; " \
+          "add the name and its default to AuthzDeploy::PLACEHOLDERS"
   end
 
   def kubectl(*args, stdin: nil)
@@ -219,7 +251,7 @@ namespace :build do
 end
 
 namespace :deploy do
-  desc "Render deploy/k8s.yaml for AIVAN_NS and apply it (DRY_RUN=1 validates only)"
+  desc "Render deploy/k8s.yaml for AIVAN_NS, HUD_HOST and DB_NS and apply it (DRY_RUN=1 validates only)"
   task :apply do
     ns = AuthzDeploy.namespace
 

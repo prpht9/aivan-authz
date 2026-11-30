@@ -9,12 +9,21 @@
 #
 # Namespace: Traefik refuses a Service in another namespace than the
 # IngressRoute that names it ("service <ns>/<name> not in the parent resource
-# namespace"), so the gate lives next to the application it guards. AIVAN_NS
-# defaults to aivan; the proof-of-concept install on this cluster uses
-# hermes-agent.
+# namespace"), so the gate lives next to the application it guards. Every
+# object names its namespace, so `kubectl apply -f -` with no -n applies into
+# the same one as `-n`.
+#
+# Exposed values, and the defaults `rake deploy:apply` supplies for them:
+#   AIVAN_NS   namespace holding aivan-hud and aivan-authz   (hermes-agent)
+#   HUD_HOST   the host the policy gates, and AIVAN_HOSTS    (aivan-hud.home.arpa)
+#   DB_NS      namespace holding the Postgres cluster        (aivan-core)
+# task/deploy.rake refuses a placeholder it did not substitute, rather than
+# applying an object into a namespace named after the placeholder. A placeholder
+# inside a flow mapping is quoted so the file parses as YAML before it is
+# rendered; the renderer removes the quotes with the substitution.
 #
 #   export AIVAN_NS=hermes-agent
-#   envsubst < deploy/k8s.yaml | kubectl apply -f -
+#   rake deploy:apply     # renders the three; DRY_RUN=1 validates only
 #
 # The Secret aivan-authz-db is not in this file. It holds the runtime
 # credential, and a placeholder in a manifest would overwrite a real secret on
@@ -40,6 +49,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: aivan-authz-policy
+  namespace: ${AIVAN_NS}
 data:
   policy.yaml: |
     # The body ceiling the proxy in front of the gate is configured with, in the
@@ -63,7 +73,7 @@ data:
     # over a pending record's code. The class is pinned to this prefix by
     # policy.New, so a second use of it is a refusal at startup.
     hosts:
-      aivan-hud.home.arpa:
+      ${HUD_HOST}:
         routes:
           - { prefix: /__aivan/enroll, class: enrollment }
           - { prefix: /admin,          class: admin }
@@ -73,6 +83,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: aivan-authz
+  namespace: ${AIVAN_NS}
   labels: { app: aivan-authz }
 spec:
   # One replica until the session table and the nonce table are shown to be
@@ -127,7 +138,7 @@ spec:
             - name: PGSSLMODE
               value: require
             - name: AIVAN_HOSTS
-              value: aivan-hud.home.arpa
+              value: ${HUD_HOST}
             - name: AIVAN_POLICY
               value: /etc/aivan/policy.yaml
             - name: AIVAN_LISTEN
@@ -192,6 +203,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: aivan-authz
+  namespace: ${AIVAN_NS}
 spec:
   selector: { app: aivan-authz }
   ports:
@@ -211,6 +223,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: aivan-authz-ingress
+  namespace: ${AIVAN_NS}
 spec:
   podSelector:
     matchLabels: { app: aivan-authz }
@@ -225,7 +238,7 @@ spec:
         # The application, for /__aivan/verify-signature. A separate peer, not a
         # field merged into Traefik's: the two select different pods.
         - namespaceSelector:
-            matchLabels: { kubernetes.io/metadata.name: hermes-agent }
+            matchLabels: { kubernetes.io/metadata.name: "${AIVAN_NS}" }
           podSelector:
             matchLabels: { app: aivan-hud }
       ports:
@@ -236,6 +249,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: aivan-authz-egress
+  namespace: ${AIVAN_NS}
 spec:
   podSelector:
     matchLabels: { app: aivan-authz }
@@ -243,7 +257,7 @@ spec:
   egress:
     - to:
         - namespaceSelector:
-            matchLabels: { kubernetes.io/metadata.name: aivan-core }
+            matchLabels: { kubernetes.io/metadata.name: "${DB_NS}" }
       ports:
         - { protocol: TCP, port: 5432 }
     # DNS.
