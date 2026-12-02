@@ -43,7 +43,7 @@ aivan-authz/
 
 ```make
 GO ?= go
-IMAGE ?= docker.home.arpa:5000/aivan-authz:latest
+IMAGE ?= docker.home.arpa:9201/aivan-authz:latest
 
 .PHONY: build test testdb lint image
 build:   ; $(GO) build -trimpath -o bin/authz ./cmd/authz

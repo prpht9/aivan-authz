@@ -209,6 +209,34 @@ func (g *Gate) Verify(w http.ResponseWriter, r *http.Request) {
 	g.denyNoProof(w, r, f)
 }
 
+// sessionAdminSignature runs the admin console's body proof and answers when the
+// request carries one. It reports whether it answered, not whether it allowed:
+// a refusal is an answer too.
+//
+// The session is read first, in verifySession, so a request with no valid cookie
+// is the ordinary no-proof denial and never asks for a signature. A valid
+// session whose device is not the signing device is refused: the signature
+// proves the body, the cookie names the actor, and combining two devices'
+// credentials is a confused deputy. The session's device comes from the row the
+// cookie resolved, not from a client header: X-Aivan-Device is the proof path's
+// header and a console page never sends it.
+func (g *Gate) sessionAdminSignature(w http.ResponseWriter, r *http.Request, f forwarded, m policy.Match, session *identity) bool {
+	if !signedAdminRequest(r, f) {
+		return false
+	}
+	v, ok := g.verifyAdminSignature(w, r, f, m)
+	if !ok {
+		return true
+	}
+	sessionDevice, err := proof.ParseDeviceID(session.DeviceID)
+	if err != nil || !strings.EqualFold(proof.FormatDeviceID(sessionDevice), proof.FormatDeviceID(v.deviceID)) {
+		g.refuse(w, r, http.StatusForbidden, ReasonRoleInsufficient, f, "signing device is not the session's")
+		return true
+	}
+	g.finishAdminSignature(w, r, f, m, v)
+	return true
+}
+
 func (g *Gate) verifyProof(w http.ResponseWriter, r *http.Request, f forwarded, m policy.Match) {
 	id, ok := g.proofIdentity(w, r, f)
 	if !ok {

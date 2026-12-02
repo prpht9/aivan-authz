@@ -234,7 +234,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: authz
-          image: docker.home.arpa:5000/aivan-authz:latest
+          image: docker.home.arpa:9201/aivan-authz:latest
           ports: [{ containerPort: 8080 }]
           securityContext:
             allowPrivilegeEscalation: false

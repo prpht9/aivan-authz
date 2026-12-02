@@ -439,6 +439,15 @@ func (g *Gate) verifySession(w http.ResponseWriter, r *http.Request, f forwarded
 		return
 	}
 
+	// The console's signed POST. The cookie has already named the actor and the
+	// device, so the signature only has to prove the body, and it has to prove
+	// it for the same device the session belongs to. It answers the request
+	// itself when the header is present, so a console action never reaches the
+	// CSRF rule: the signature covers method, path and body (adminsig.go).
+	if g.sessionAdminSignature(w, r, f, m, id) {
+		return
+	}
+
 	if reason := csrfRefusal(r, f.Method); reason != "" {
 		g.refuse(w, r, http.StatusForbidden, reason, f, "csrf")
 		return

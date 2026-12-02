@@ -41,7 +41,7 @@ module AuthzDeploy
     "DB_NS"    => "aivan-core"
   }.freeze
 
-  # The house registry serves plain HTTP on :5000. A registry behind TLS needs
+  # The house registry serves plain HTTP on :9201. A registry behind TLS needs
   # REGISTRY_SCHEME=https.
   SCHEME = ENV.fetch("REGISTRY_SCHEME", "http")
 
@@ -79,7 +79,7 @@ module AuthzDeploy
   def image
     IMAGE
   rescue NameError
-    ENV.fetch("IMAGE", "docker.home.arpa:5000/aivan-authz:latest")
+    ENV.fetch("IMAGE", "docker.home.arpa:9201/aivan-authz:latest")
   end
 
   # <registry>/<repo>[:tag]. The registry carries a port, so the split is on the

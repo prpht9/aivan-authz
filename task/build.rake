@@ -2,7 +2,7 @@
 
 GO    = ENV.fetch("GO", "go")
 GOFMT = ENV.fetch("GOFMT", "gofmt")
-IMAGE = ENV.fetch("IMAGE", "docker.home.arpa:5000/aivan-authz:latest")
+IMAGE = ENV.fetch("IMAGE", "docker.home.arpa:9201/aivan-authz:latest")
 
 namespace :build do
   desc "Build both binaries: bin/authz (gate) and bin/authz-admin (operator)"
