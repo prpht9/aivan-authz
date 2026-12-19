@@ -39,6 +39,20 @@ func TestPageWritesTheResultElement(t *testing.T) {
 	}
 }
 
+// TestPageResultKeysAreAttributes: the fields are written with setAttribute, so
+// a hyphenated key such as 'user-id' is one attribute. `dataset[key] = value`
+// throws on a hyphen and the form's catch reports a key failure instead, after
+// the device has already been claimed.
+func TestPageResultKeysAreAttributes(t *testing.T) {
+	js := enrollScript(t)
+	if strings.Contains(js, "resultEl.dataset[") {
+		t.Error("app.js writes a result field through dataset, which throws on 'user-id'")
+	}
+	if !strings.Contains(js, "resultEl.setAttribute('data-' + key, value)") {
+		t.Error("app.js does not write the result fields as data- attributes")
+	}
+}
+
 // TestPageResultIsSetAsText: a sentence from the browser or the gate is text,
 // never markup.
 func TestPageResultIsSetAsText(t *testing.T) {
