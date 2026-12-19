@@ -214,8 +214,14 @@ select public_key, alg, origin, state, revoked_at, user_id
 // application decides who may act on it — the column is the one fact that tells
 // the two apart. It grants nothing: the gate still cannot write an approval, and
 // it learns no rank.
+//
+// **`relay_request_id` finds the block in a one-touch batch.** A batch's signed
+// bytes are one eight-line decision per request, and each names the relay's id,
+// which is the id the phone was shown and the only name the two sides share
+// (doc/multi_approval_spec.md §3, §7). Null for a request not yet posted, and
+// such a row is verified as a single decision.
 const ApprovalHashSQL = `
-select request_hash, subject_user_id, approver_requirement
+select request_hash, subject_user_id, approver_requirement, relay_request_id
   from authz.approvals
  where id = $1`
 

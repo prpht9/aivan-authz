@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -239,8 +241,9 @@ func (g *Gate) verifyApprovalSignature(w http.ResponseWriter, r *http.Request, d
 	var storedHash []byte
 	var subjectID int64
 	var requirement string
+	var relayID pgtype.Text
 	err := g.pool.QueryRow(r.Context(), store.StmtApprovalHash, approvalID).
-		Scan(&storedHash, &subjectID, &requirement)
+		Scan(&storedHash, &subjectID, &requirement, &relayID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		g.signatureRefused(w, r, audit.Unknown)
 		return
@@ -255,8 +258,33 @@ func (g *Gate) verifyApprovalSignature(w http.ResponseWriter, r *http.Request, d
 	// The hash is the third line, written as lowercase hex by the signer, and it
 	// has to be the hex of the stored bytes. Encoding rather than hashing
 	// again is the point: the stored value is already a digest.
-	signedHash, ok := thirdLine(body)
-	if !ok || signedHash != hex.EncodeToString(storedHash) {
+	//
+	// **One touch may answer several requests.** The app signs a batch
+	// (`aivan-approval-batch-v1`, doc/multi_approval_spec.md §3): four header
+	// lines, then one eight-line decision block per entry, and a signature over
+	// the whole batch (§7). This request's decision is the block whose line 2 is
+	// the relay request id this service assigned — the id the phone was shown —
+	// and the hash is that block's line 3. The signature is checked over the
+	// batch below, unchanged: `proof.Verify` covers the bytes the phone signed.
+	signedHash := ""
+	if block, batch := batchBlockFor(body, relayID.String); batch {
+		// A batch whose block for this request is missing, or whose block is
+		// not about the same person's device, is a bad signature: the error
+		// body is constant, and the reason in the decision log says which.
+		if block == nil || len(block) < 3 {
+			g.signatureRefused(w, r, audit.BadSignature)
+			return
+		}
+		signedHash = block[2]
+	} else {
+		value, ok := thirdLine(body)
+		if !ok {
+			g.signatureRefused(w, r, audit.BadSignature)
+			return
+		}
+		signedHash = value
+	}
+	if signedHash != hex.EncodeToString(storedHash) {
 		g.signatureRefused(w, r, audit.BadSignature)
 		return
 	}
@@ -285,6 +313,55 @@ func (g *Gate) verifyApprovalSignature(w http.ResponseWriter, r *http.Request, d
 // subject. Spelled here rather than derived, because the gate reads the column as
 // data and must not learn the rest of the vocabulary (spec §13).
 const approvalRequirementSelfOrAdmin = "self_or_admin"
+
+// The one-touch batch (`aivan-approval-batch-v1`, doc/multi_approval_spec.md
+// §3): four header lines and eight lines per decision block, no trailing
+// newline. The format is the phone app's and the relay's; the gate reads just
+// enough of it to find one request's block.
+const (
+	batchVersion      = "aivan-approval-batch-v1"
+	batchHeaderLines  = 4
+	batchDecisionLine = 8
+	// The relay refuses more than twenty in one statement, so a larger count
+	// is a body this service never sees and will not read.
+	batchMaxEntries = 20
+)
+
+// batchBlockFor returns this request's block and whether the body is a batch
+// at all. The block is the eight lines whose second is `relayID` — the relay's
+// id for the request, which is the name the phone signed because it is the one
+// the phone was shown. A batch that does not parse, names no block for this
+// request, or names it twice answers a nil block.
+//
+// The header's device and instant are stated again in every block; a block
+// that disagrees with its header is one the relay refused, so it answers nil.
+func batchBlockFor(body []byte, relayID string) ([]string, bool) {
+	lines := strings.Split(string(body), "\n")
+	if len(lines) == 0 || lines[0] != batchVersion {
+		return nil, false
+	}
+	if relayID == "" || len(lines) < batchHeaderLines {
+		return nil, true
+	}
+	count, err := strconv.Atoi(lines[3])
+	if err != nil || count < 1 || count > batchMaxEntries ||
+		len(lines) != batchHeaderLines+count*batchDecisionLine {
+		return nil, true
+	}
+	var found []string
+	for i := 0; i < count; i++ {
+		start := batchHeaderLines + i*batchDecisionLine
+		block := lines[start : start+batchDecisionLine]
+		if block[1] != relayID {
+			continue
+		}
+		if found != nil || block[4] != lines[1] || block[7] != lines[2] {
+			return nil, true
+		}
+		found = block
+	}
+	return found, true
+}
 
 // thirdLine returns the third newline-separated field of body. The canonical
 // strings in this system are newline-separated with no trailing newline, so a

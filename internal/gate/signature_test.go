@@ -113,6 +113,55 @@ func TestThirdLineIsTheSignedRequestHash(t *testing.T) {
 	}
 }
 
+// TestBatchBlockForFindsThisRequestsBlock pins the one-touch batch's reading
+// (doc/multi_approval_spec.md §3, §7): the body is a batch when line 1 says so,
+// the block is the eight lines whose second is the relay id, and a batch that
+// names no block for it, names it twice, or disagrees with its own header
+// answers no block.
+func TestBatchBlockForFindsThisRequestsBlock(t *testing.T) {
+	block := func(relayID, hash, device, at string) string {
+		return strings.Join([]string{
+			"aivan-approval-decision-v2", relayID, hash, "approve", device, "3600",
+			"2026-12-19T20:00:00Z", at}, "\n")
+	}
+	device, at := "1f0c1a3e-0000-4000-8000-000000000001", "2026-12-19T19:00:00Z"
+	other := strings.Join([]string{"aivan-approval-batch-v1", device, at, "2",
+		block("relay-a", strings.Repeat("a", 64), device, at),
+		block("relay-b", strings.Repeat("b", 64), device, at)}, "\n")
+
+	got, batch := batchBlockFor([]byte(other), "relay-b")
+	if !batch || got == nil || got[2] != strings.Repeat("b", 64) {
+		t.Fatalf("block for relay-b = %v (%v), want the second block's hash", got, batch)
+	}
+	if got, batch := batchBlockFor([]byte(other), "relay-c"); !batch || got != nil {
+		t.Fatalf("a batch naming no such block answered %v (%v)", got, batch)
+	}
+
+	twice := strings.Join([]string{"aivan-approval-batch-v1", device, at, "2",
+		block("relay-a", strings.Repeat("a", 64), device, at),
+		block("relay-a", strings.Repeat("b", 64), device, at)}, "\n")
+	if got, _ := batchBlockFor([]byte(twice), "relay-a"); got != nil {
+		t.Fatal("a batch naming the request twice answered a block")
+	}
+
+	header := strings.Join([]string{"aivan-approval-batch-v1", device, at, "2",
+		block("relay-a", strings.Repeat("a", 64), device, at),
+		block("relay-b", strings.Repeat("b", 64), "another-device", at)}, "\n")
+	if got, _ := batchBlockFor([]byte(header), "relay-b"); got != nil {
+		t.Fatal("a block disagreeing with its header answered a block")
+	}
+
+	short := "aivan-approval-batch-v1\nd\nat\n3\n" + block("relay-a", "x", device, at)
+	if got, batch := batchBlockFor([]byte(short), "relay-a"); !batch || got != nil {
+		t.Fatal("a batch shorter than its count answered a block")
+	}
+
+	single := "aivan-approval-decision-v2\nrelay-a\nhash\napprove\nd\n\n\nat"
+	if got, batch := batchBlockFor([]byte(single), "relay-a"); batch || got != nil {
+		t.Fatal("a single decision read as a batch")
+	}
+}
+
 // TestVerifySignatureClaimsCarryNoAuthority pins the response shape: claims
 // name the principal and its owner, and nothing that could be read as a
 // permission.
