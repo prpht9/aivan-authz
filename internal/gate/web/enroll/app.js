@@ -152,7 +152,9 @@ function record(state, text, data) {
   }
   resultEl.dataset.result = state;
   for (const [key, value] of Object.entries(data || {})) {
-    resultEl.dataset[key] = value;
+    // setAttribute, not dataset[key]: a hyphenated key such as 'user-id' is a
+    // DOMException through dataset, thrown after the device is already claimed.
+    resultEl.setAttribute('data-' + key, value);
   }
   resultEl.textContent = text;
 }
