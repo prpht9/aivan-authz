@@ -1003,6 +1003,115 @@ func TestEnrollPagePlaceholderMatchesTheCodeLength(t *testing.T) {
 	}
 }
 
+// TestEnrollPageSendsTheCodesKind: the gate refuses a claim whose kind is not
+// the minted record's, and a panel's code needs a page that says `panel`. The
+// script reads ?kind=, sends one of the two kinds the page offers, and defaults
+// to browser, which is what a page in a person's profile is.
+func TestEnrollPageSendsTheCodesKind(t *testing.T) {
+	e := newEnv(t)
+
+	req, _ := http.NewRequest(http.MethodGet, e.server.URL+gate.EnrollPath+"/app.js", nil)
+	req.Header.Set("X-Forwarded-Host", testHost)
+	resp, err := e.client.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	script := readResponse(t, resp).Body
+
+	// The claim body's kind is the variable, not the literal a browser claim
+	// used to send: a `kind: 'browser'` line inside the fetch body is the bug
+	// this pins.
+	body := regexp.MustCompile(`(?s)fetch\('/__aivan/enroll',.*?body: JSON\.stringify\(\{(.*?)\}\)`).
+		FindStringSubmatch(script)
+	if body == nil {
+		t.Fatal("app.js has no claim body")
+	}
+	if regexp.MustCompile(`kind:\s*'`).MatchString(body[1]) {
+		t.Fatal("app.js hardcodes the claim's kind")
+	}
+	if !regexp.MustCompile(`(?m)^\s*kind,\s*$`).MatchString(body[1]) {
+		t.Error("app.js does not send the claim's kind")
+	}
+	if !strings.Contains(script, "get('kind')") {
+		t.Error("app.js does not read ?kind=")
+	}
+	for _, k := range []string{`'browser'`, `'panel'`} {
+		if !strings.Contains(script, k) {
+			t.Errorf("app.js does not offer %s", k)
+		}
+	}
+}
+
+// TestEnrollPageRefusesAnUnknownKind: a parameter the page does not know is not
+// a kind the gate would take, so it claims as a browser. The page never sends a
+// value the record could not carry.
+func TestEnrollPageRefusesAnUnknownKind(t *testing.T) {
+	e := newEnv(t)
+	req, _ := http.NewRequest(http.MethodGet, e.server.URL+gate.EnrollPath+"/app.js", nil)
+	req.Header.Set("X-Forwarded-Host", testHost)
+	resp, err := e.client.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	script := readResponse(t, resp).Body
+	if !strings.Contains(script, "KINDS.includes(kind) ? kind : 'browser'") {
+		t.Error("app.js does not fall back to browser for an unknown kind")
+	}
+}
+
+// TestCardModuleIsServed: the image copies this module beside the kiosk's page,
+// and a host that has not run the image fetches it here. It is the same file
+// and it names the reserved key.
+func TestCardModuleIsServed(t *testing.T) {
+	e := newEnv(t)
+	req, _ := http.NewRequest(http.MethodGet, e.server.URL+gate.EnrollPath+"/static/aivan-enroll.js", nil)
+	req.Header.Set("X-Forwarded-Host", testHost)
+	resp, err := e.client.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	r := readResponse(t, resp)
+	if r.Status != http.StatusOK {
+		t.Fatalf("card module = %d", r.Status)
+	}
+	if !strings.Contains(r.Body, "zswVB9wd3XKVlRwpCIjwla25BE0bc9aW5t8GXWg71Pw") {
+		t.Error("the card module does not carry the reserved key")
+	}
+	// The page's own copy of the same constant, so the two cannot drift.
+	page, _ := http.NewRequest(http.MethodGet, e.server.URL+gate.EnrollPath+"/app.js", nil)
+	page.Header.Set("X-Forwarded-Host", testHost)
+	pr, _ := e.client.Do(page)
+	if !strings.Contains(readResponse(t, pr).Body, "zswVB9wd3XKVlRwpCIjwla25BE0bc9aW5t8GXWg71Pw") {
+		t.Error("app.js does not carry the reserved key its card module names")
+	}
+}
+
+// TestPanelCodeIsClaimedWithKindPanel: the same signature and key, with the
+// record's kind, lands a `panel` device. A panel code claimed as a browser is
+// refused elsewhere; this is the request a headless panel makes.
+func TestPanelCodeIsClaimedWithKindPanel(t *testing.T) {
+	e := newEnv(t)
+	e.seedUsers()
+	code := e.mintPending(userAlice, testHost, "panel", 15*time.Minute)
+	c := newClaimant(t, "ed25519")
+
+	req := claimFor(t, code, c)
+	req.Kind = "panel"
+	r := e.claim(req)
+	if r.Status != http.StatusCreated {
+		t.Fatalf("panel claim = %d %q, want 201", r.Status, r.Body)
+	}
+	var body struct {
+		DeviceID string `json:"device_id"`
+	}
+	if err := json.Unmarshal([]byte(r.Body), &body); err != nil || body.DeviceID == "" {
+		t.Fatalf("201 without a device id: %q", r.Body)
+	}
+	if got := r.Header.Get(gate.HeaderDeviceKind); got != "panel" {
+		t.Errorf("%s = %q, want panel", gate.HeaderDeviceKind, got)
+	}
+}
+
 // TestEnrollPageReferencesItsOwnAssets is the regression for a page served at
 // /__aivan/enroll that referenced app.js relatively: that resolves to
 // /__aivan/app.js, the script never loads, and the form submits natively with

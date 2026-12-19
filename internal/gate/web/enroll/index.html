@@ -120,6 +120,10 @@
 
     <button id="go" type="submit">Enroll</button>
     <p id="status" role="status" aria-live="polite"></p>
+    <!-- The page's outcome for a program: aivan-touchscreen enroll reads this
+         element out of a headless run. Hidden, empty until the page writes it,
+         and set with textContent so no sentence becomes markup. -->
+    <div id="aivan-result" role="note" aria-label="aivan-enroll" hidden></div>
   </form>
 
   <p class="meta" id="meta"></p>

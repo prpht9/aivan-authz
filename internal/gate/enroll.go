@@ -126,6 +126,10 @@ func (g *Gate) servePage(w http.ResponseWriter, r *http.Request, body []byte) {
 const (
 	enrollJSPath        = "/__aivan/enroll/app.js"
 	enrollCanonicalPath = "/__aivan/enroll/canonical.js"
+	// enrollCardPath is the module the image installs beside the kiosk's page.
+	// It answers what the kiosk's content directory asks for and nothing else:
+	// the reserved key's public half, and two file paths.
+	enrollCardPath = "/__aivan/enroll/static/aivan-enroll.js"
 )
 
 // EnrollAsset serves the page's script files, refusing every other path. It is
@@ -147,6 +151,8 @@ func (g *Gate) EnrollAsset(w http.ResponseWriter, r *http.Request) {
 		body = g.page.JS
 	case enrollCanonicalPath:
 		body = g.page.Canonical
+	case enrollCardPath:
+		body = g.page.Card
 	default:
 		g.refuse(w, r, http.StatusNotFound, ReasonBadRequest, forwarded{}, "no such asset")
 		return

@@ -20,6 +20,8 @@ var (
 	enrollJS []byte
 	//go:embed web/enroll/canonical.js
 	enrollCanonicalJS []byte
+	//go:embed web/enroll/static/aivan-enroll.js
+	enrollCardJS []byte
 
 	//go:embed web/login/index.html
 	loginIndex []byte
@@ -41,6 +43,10 @@ type PageSource struct {
 	// human, and so the canonical builder is importable by a test.
 	JS        []byte
 	Canonical []byte
+	// Card is the module the image copies beside the kiosk's page, served at
+	// /__aivan/enroll/static/aivan-enroll.js so a host can fetch it without the
+	// image (aivan-touchscreen/doc/design.md §4.6).
+	Card []byte
 
 	// The login page, served at /__aivan/login. Reproof is the module the page
 	// imports, and the module an application page imports from this origin so
@@ -57,6 +63,7 @@ func EmbeddedPage() *PageSource {
 		Index:     enrollIndex,
 		JS:        enrollJS,
 		Canonical: enrollCanonicalJS,
+		Card:      enrollCardJS,
 
 		LoginIndex:     loginIndex,
 		LoginJS:        loginJS,

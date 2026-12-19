@@ -44,6 +44,122 @@ function redirectTarget() {
 const target = redirectTarget();
 
 // ---------------------------------------------------------------------------
+// Device kind
+//
+// The gate matches the claim's kind against the kind the code was minted for
+// and refuses a mismatch. A browser is the default, so a page opened with no
+// parameter claims as one. A headless panel passes ?kind=panel, because the
+// panel's key and cookie are of a panel: a browser-kind claim would leave it
+// holding a session the panel kind does not have.
+// ---------------------------------------------------------------------------
+const KINDS = ['browser', 'panel'];
+
+function claimKind() {
+  const kind = new URLSearchParams(location.search).get('kind') || 'browser';
+  return KINDS.includes(kind) ? kind : 'browser';
+}
+
+const kind = claimKind();
+
+// ---------------------------------------------------------------------------
+// The card's reserved key
+//
+// The image puts one Ed25519 seed, which is public, in the kiosk's panel.key,
+// and serves two facts from the kiosk's content directory: a profile that
+// holds that key and has a device.json beside it lost the key it was enrolled
+// with (a page that replaced it), and a person at the kiosk gets the code the
+// operator's claim wrote. A profile that is not the kiosk's is left alone, so
+// every other device's page behaves exactly as before. Neither fact is
+// trusted: the claim still has to verify.
+// ---------------------------------------------------------------------------
+const RESERVED = 'zswVB9wd3XKVlRwpCIjwla25BE0bc9aW5t8GXWg71Pw';
+const KIOSK_HOME = '/var/lib/aivan-touchscreen';
+
+async function readText(path) {
+  try {
+    const resp = await fetch(path, { cache: 'no-store', credentials: 'omit' });
+    return resp.ok ? (await resp.text()).trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+async function cardHooks() {
+  const reserved = await readText('/__aivan/enroll/static/reserved.pub');
+  if (reserved !== RESERVED) return {};
+
+  // panel.pub and device.json are written by something other than this page,
+  // so a browser that is not the kiosk's fetches two 404s and stops here.
+  const own = await readText(KIOSK_HOME + '/panel.pub');
+  if (own !== RESERVED) return {};
+
+  // The record names the device the key enrolled. The profile's own key is a
+  // non-extractable CryptoKey in IndexedDB, so the only way to compare is the
+  // one public value the page knows: the public_key of the claim it made. A
+  // record of another device beside this profile's key is a page that replaced
+  // the key after it claimed (the record is written by the claim's caller).
+  const record = await readText(KIOSK_HOME + '/device.json');
+  if (record) {
+    try {
+      const claimed = String(JSON.parse(record).public_key || '');
+      if (claimed && claimed !== own) return { lost: true, record };
+    } catch {
+      // An unreadable record is not evidence either way.
+    }
+  }
+
+  // One code for the person at the screen, until the claim consumes it.
+  const code = await readText(KIOSK_HOME + '/enroll-code');
+  return code ? { prefill: code } : {};
+}
+
+// enrolledAt is the record's date, or '' when it does not parse. It is read
+// only to say when the screen was last enrolled.
+function enrolledAt(record) {
+  try {
+    const at = JSON.parse(record).enrolled_at;
+    return at ? new Date(at).toLocaleString() : '';
+  } catch {
+    return '';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The result, for a program
+//
+// A person reads the status line; a program cannot. This element is for one:
+// the panel card's `aivan-touchscreen enroll` runs this page in a headless
+// browser and reads the element back out of --dump-dom
+// (aivan-touchscreen/internal/enrollbrowser, doc/design.md §4.6). It is hidden,
+// it is written on every outcome, and its data-result is the page's own words
+// in one word.
+//
+// The text is set with textContent, so a sentence the gate or a browser wrote
+// can never become markup here.
+// ---------------------------------------------------------------------------
+const RESULT_ID = 'aivan-result';
+const RESULT_LABEL = 'aivan-enroll';
+let resultEl = document.getElementById(RESULT_ID);
+
+function record(state, text, data) {
+  if (!resultEl) {
+    resultEl = document.createElement('div');
+    resultEl.id = RESULT_ID;
+    resultEl.hidden = true;
+    resultEl.setAttribute('role', 'note');
+    resultEl.setAttribute('aria-label', RESULT_LABEL);
+    document.body.appendChild(resultEl);
+  }
+  resultEl.dataset.result = state;
+  for (const [key, value] of Object.entries(data || {})) {
+    // setAttribute, not dataset[key]: a hyphenated key such as 'user-id' is a
+    // DOMException through dataset, thrown after the device is already claimed.
+    resultEl.setAttribute('data-' + key, value);
+  }
+  resultEl.textContent = text;
+}
+
+// ---------------------------------------------------------------------------
 // Status
 // ---------------------------------------------------------------------------
 function say(text, kind) {
@@ -170,7 +286,7 @@ async function claim(code, choice, key) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       code,
-      kind: 'browser',
+      kind,
       alg: choice.wire,
       public_key: key.publicKey,
       signature: b64url(signature),
@@ -206,14 +322,39 @@ async function main() {
     // HTTP origin, or a very old browser, lands here.
     say('This browser cannot generate a key, so it cannot enroll. ' +
         'Use a current browser over HTTPS.', 'bad');
+    record('failed', 'This browser cannot generate a key, so it cannot enroll.', {});
     els.go.disabled = true;
     return;
   }
 
-  const stored = await loadStored();
+  let stored = await loadStored();
+  const hooks = await cardHooks();
+  if (hooks.lost) {
+    // The card's profile wrote device.json with the reserved key: the page it
+    // was claimed with replaced it. The key is public, so the record is no
+    // identity to keep.
+    say('This screen lost the key it was enrolled with' +
+        (enrolledAt(hooks.record) ? ` on ${enrolledAt(hooks.record)}` : '') +
+        '. Enroll it again with a new code.', 'bad');
+    record('lost-key', 'This screen lost the key it was enrolled with.', {});
+    await new Promise((resolve) => {
+      const db = indexedDB.open(DB_NAME, 1);
+      db.onsuccess = () => {
+        const tx = db.result.transaction(STORE, 'readwrite');
+        tx.objectStore(STORE).delete(location.origin);
+        tx.oncomplete = resolve;
+        tx.onerror = resolve;
+      };
+      db.onerror = resolve;
+    });
+    stored = null;
+  }
   els.meta.textContent = stored
     ? `This browser already holds a key from ${new Date(stored.createdAt).toLocaleString()}.`
     : '';
+  if (hooks.prefill && !els.code.value) {
+    els.code.value = hooks.prefill;
+  }
 
   els.form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -222,6 +363,7 @@ async function main() {
     const code = normalizeCode(els.code.value);
     if (!validCode(code)) {
       say(`That does not look like an enrollment code. Enter all ${CODE_LEN} characters.`, 'bad');
+      record('bad-code', 'That does not look like an enrollment code.', {});
       els.code.focus();
       return;
     }
@@ -245,7 +387,15 @@ async function main() {
           createdAt: Date.now(),
         });
         say('Enrolled. Opening your page…', 'good');
-        location.replace(target);
+        record('enrolled', 'enrolled', {
+          device: body.device_id || '',
+          'user-id': String(body.user_id ?? ''),
+          username: body.username || '',
+          kind,
+        });
+        // A program reads the result before it navigates; the redirect is for
+        // a person, and a hidden tab is allowed to stay on the page.
+        if (!document.hidden) location.replace(target);
         return;
       }
 
@@ -255,21 +405,26 @@ async function main() {
         // apart, and saying so would only guess.
         say('That enrollment was refused. The code may be wrong, already used ' +
             'or expired. Ask for a new code.', 'bad');
+        record('refused', 'That enrollment was refused. The code may be wrong, already used or expired.', {});
       } else if (resp.status === 400) {
         say('The request was not accepted. This browser may store keys ' +
             'differently; try a current Chrome, Firefox or Safari.', 'bad');
+        record('bad-request', 'The request was not accepted.', {});
       } else {
         say(`The service answered ${resp.status}. Try again in a moment.`, 'bad');
+        record('failed', `The service answered ${resp.status}.`, {});
       }
     } catch (err) {
       if (err && err.noncompliant) {
         say('This browser reports an exportable key pair, which this page ' +
             'will not enroll (it ' + err.detail + '). Use a current browser.', 'bad');
+        record('failed', 'This browser reports an exportable key pair, which this page will not enroll.', {});
         els.go.disabled = true;
         return;
       }
       say('This browser could not create the key. Use a current browser over ' +
           'HTTPS.', 'bad');
+      record('failed', 'This browser could not create the key.', {});
       console.error(err);
     } finally {
       busy(false);
