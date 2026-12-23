@@ -53,6 +53,10 @@ func NewRouterWith(o RouterOptions) http.Handler {
 		// one, and the gate must answer every method without a panic.
 		mux.HandleFunc("/__aivan/verify", o.Gate.Verify)
 		mux.HandleFunc("/__aivan/nonce", o.Gate.Nonce)
+		// The read-only decision. An application's router and a supervisor ask
+		// it what the gate would say before they hold a credential, so neither
+		// has to read a denial's body to learn the reason.
+		mux.HandleFunc(gate.CheckPath, o.Gate.Check)
 		// The session endpoints are reached directly, not through forwardAuth,
 		// so they live on this router like the others and the handler decides
 		// POST from DELETE.

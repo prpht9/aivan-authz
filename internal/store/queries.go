@@ -4,6 +4,7 @@ package store
 // gate executes them by name rather than by re-sending SQL.
 const (
 	StmtVerify        = "aivan_verify"
+	StmtDeviceProbe   = "aivan_device_probe"
 	StmtNonce         = "aivan_nonce_insert"
 	StmtCountID       = "aivan_nonce_count"
 	StmtSessionMint   = "aivan_session_mint"
@@ -79,6 +80,30 @@ returning expires_at`
 // admin binary's job (doc/schema-handover.md §5), so the cap is measured here
 // and the rows are removed elsewhere.
 const NonceCountSQL = `select count(*) from authz.nonces`
+
+// DeviceProbeSQL is VerifySQL without the consume: the same device row and the
+// same columns, read and not spent. The gate's read-only Decide answers a
+// request whose proof it will not mint or accept with the reason a decision
+// would refuse, and it must leave the request's own nonce for the request.
+//
+// The nonce is a predicate on the device, not a row here, so a nonce issued for
+// another device reads no row and the caller says `nonce_unknown`, the same
+// word the consume gives it.
+const DeviceProbeSQL = `
+select d.id, d.public_key, d.alg, d.kind, d.state, d.revoked_at, d.user_id, d.origin,
+       u.username, u.active, now(),
+       coalesce(array_agg(g.name order by g.name)
+                filter (where g.name is not null), '{}') as roles
+  from authz.devices d
+  join authz.nonces n on n.device_id = d.id
+  join public.users u  on u.id = d.user_id
+  left join public.groups_users gu on gu.user_id = u.id
+  left join public.groups g        on g.id = gu.group_id
+ where n.nonce_hash = $1
+   and n.device_id  = $2
+   and n.expires_at > now()
+ group by d.id, d.public_key, d.alg, d.kind, d.state, d.revoked_at, d.user_id, d.origin,
+          u.username, u.active`
 
 // SessionMintSQL inserts one session and stamps the device's last_seen_at in
 // the same statement, so the one write per session lifetime also answers "when
@@ -234,6 +259,7 @@ select request_hash, subject_user_id, approver_requirement, relay_request_id
 func GateStatements() []Statement {
 	return []Statement{
 		{Name: StmtVerify, SQL: VerifySQL},
+		{Name: StmtDeviceProbe, SQL: DeviceProbeSQL},
 		{Name: StmtNonce, SQL: NonceSQL},
 		{Name: StmtCountID, SQL: NonceCountSQL},
 		{Name: StmtSessionMint, SQL: SessionMintSQL},

@@ -209,6 +209,154 @@ func (g *Gate) Verify(w http.ResponseWriter, r *http.Request) {
 	g.denyNoProof(w, r, f)
 }
 
+// Decide answers without writing. It is the same decision Verify reaches, with
+// the refusals returned as a reason instead of a response, for an application
+// that wants to route its own page for a lapsed session before the gate does.
+//
+// Nothing is minted, consumed or written: a proof path answers with the reason
+// its next request would be refused for, and a request it would allow reports
+// ok. A cookie is read, never slid and never deleted; an unknown or expired one
+// is the lapsed reason.
+//
+// The identity headers are refused here as input because nothing marks the
+// caller as trusted: on a proxied 2xx Traefik removes every X-Aivan-* header
+// it did not put there, and this handler is a second way in that has no
+// proxy. An application that read identity from a client's header would turn
+// this into a way to be an administrator.
+func (g *Gate) Decide(r *http.Request) (audit.Reason, bool) {
+	if r.Header.Get(HeaderUserID) != "" || r.Header.Get(HeaderUser) != "" ||
+		r.Header.Get(HeaderRoles) != "" || r.Header.Get(HeaderDeviceID) != "" ||
+		r.Header.Get(HeaderDeviceKind) != "" || r.Header.Get(HeaderProof) != "" {
+		return ReasonNoProof, false
+	}
+	f, ok := forwardedFrom(r)
+	if !ok {
+		return ReasonForwardedMissing, false
+	}
+	m, reason, ok := g.readRoute(f)
+	if !ok {
+		return reason, false
+	}
+	if m.Class == policy.ClassPublic {
+		return ReasonPublicRoute, true
+	}
+	if anyProofHeader(r) {
+		// A proof's nonce belongs to the request that will consume it, so this
+		// reads the device and never spends the nonce.
+		return g.probeProof(r, f, m)
+	}
+	token, ok := sessionToken(r)
+	if !ok {
+		return ReasonNoProof, false
+	}
+	return g.probeSession(r.Context(), token, f.Host, m)
+}
+
+// readRoute resolves host, scheme and policy without answering. It is route's
+// checks with the refusal returned instead of sent; the reasons are the ones
+// route would log, so the check cannot say a plaintext arrival is an unknown
+// host.
+func (g *Gate) readRoute(f forwarded) (policy.Match, audit.Reason, bool) {
+	scheme, known := g.table.Scheme(f.Host)
+	if !known {
+		return policy.Match{}, ReasonHostUnknown, false
+	}
+	if f.Scheme != scheme {
+		return policy.Match{}, ReasonPlainHTTP, false
+	}
+	m, err := g.table.Match(f.Host, f.Target)
+	if err != nil {
+		return policy.Match{}, ReasonHostUnknown, false
+	}
+	return m, "", true
+}
+
+// probeProof is proofIdentity without the consume: it runs every check a real
+// proof runs except the nonce, whose one row this must not spend, and the
+// signature, which covers a request this one is not.
+func (g *Gate) probeProof(r *http.Request, f forwarded, m policy.Match) (audit.Reason, bool) {
+	deviceHeader := r.Header.Get(HeaderDevice)
+	nonceHeader := r.Header.Get(HeaderNonce)
+	if deviceHeader == "" || nonceHeader == "" ||
+		r.Header.Get(HeaderSignature) == "" || r.Header.Get(HeaderTimestamp) == "" {
+		return ReasonMalformedProof, false
+	}
+	deviceID, err := proof.ParseDeviceID(deviceHeader)
+	if err != nil {
+		return ReasonMalformedProof, false
+	}
+	nonceBytes, err := decodeNonce(nonceHeader)
+	if err != nil {
+		return ReasonMalformedProof, false
+	}
+	row, err := g.readDevice(r.Context(), proof.SHA256Sum(nonceBytes), deviceID)
+	if err != nil {
+		if errors.Is(err, errNoNonce) {
+			return ReasonNonceUnknown, false
+		}
+		return ReasonDatabase, false
+	}
+	if ok, reason := deviceUsable(row); !ok {
+		return reason, false
+	}
+	id := newIdentity(proof.FormatDeviceID(row.id), row.kind, row.userID,
+		row.username, row.roles, ProofNonce)
+	return classReason(id, m)
+}
+
+// probeSession is verifySession without the CSRF rule and the response. The
+// session row answers for its own device, so a revoked device and a lapsed
+// session have the reasons the deciding path gives.
+func (g *Gate) probeSession(ctx context.Context, token, origin string, m policy.Match) (audit.Reason, bool) {
+	row, err := g.readSession(ctx, token, origin)
+	if err != nil {
+		if errors.Is(err, errNoSession) {
+			return ReasonSessionInvalid, false
+		}
+		return ReasonDatabase, false
+	}
+	if row.revokedAt != nil {
+		return ReasonDeviceRevoked, false
+	}
+	if row.state != deviceStateLive {
+		return ReasonDevicePending, false
+	}
+	if !row.userActive {
+		return ReasonUserInactive, false
+	}
+	if hasOccupant(row.kind) && !safeUsername(row.username) {
+		return ReasonUsername, false
+	}
+	id := newIdentity(proof.FormatDeviceID(row.id), row.kind, row.userID,
+		row.username, row.roles, ProofSession)
+	return classReason(id, m)
+}
+
+// deviceUsable runs the per-device checks the proof path makes after its row
+// read, in the same order, so the two paths cannot disagree about a device.
+func deviceUsable(row verifyRow) (bool, audit.Reason) {
+	switch {
+	case row.revokedAt != nil:
+		return false, ReasonDeviceRevoked
+	case row.state != deviceStateLive:
+		return false, ReasonDevicePending
+	case !row.userActive:
+		return false, ReasonUserInactive
+	}
+	return true, ""
+}
+
+// classReason is the policy check both paths end on.
+func classReason(id *identity, m policy.Match) (audit.Reason, bool) {
+	if err := CheckClass(id, m); err != nil {
+		if reason, ok := IsDenial(err); ok && reason != "" {
+			return reason, false
+		}
+		return ReasonRoleInsufficient, false
+	}
+	return "", true
+}
+
 // sessionAdminSignature runs the admin console's body proof and answers when the
 // request carries one. It reports whether it answered, not whether it allowed:
 // a refusal is an answer too.
@@ -502,6 +650,10 @@ func (g *Gate) bodyDigest(w http.ResponseWriter, r *http.Request, method string)
 // the login page, everything else gets the constant 401. A non-GET method is
 // never redirected, because redirecting a body loses it.
 //
+// The redirect does not carry HeaderReauth: Location already names the same
+// page and query, and a 302 is a browser-shaped answer with a destination to
+// follow. HeaderReauth exists for the 401s, where no Location can be set.
+//
 // The login page, not the enrollment page, because the gate cannot tell an
 // unenrolled browser from one whose session merely lapsed: both arrive with no
 // cookie. The login page can tell, from the key in IndexedDB, and it is the one
@@ -526,6 +678,22 @@ func (g *Gate) denyNoProof(w http.ResponseWriter, r *http.Request, f forwarded) 
 	g.deny401(w, r, f, ReasonNoProof)
 }
 
+// HeaderReauth names, on a 401, the gate's own re-proof page and the request
+// that refusal was for: LoginPath plus ?rd=<url.QueryEscape(Target)>, the same
+// value the no-proof redirect's Location carries. It is the same for every
+// reason, so the header is not an oracle (S14); what it adds is an answer a
+// client without a browser can read, which is the whole of a forwardAuth
+// denial whose 401 has no Location.
+//
+// It is an absolute path on the request's own origin, not a destination on
+// another host: the no-proof 302 already carries LoginPath in Location, and
+// Traefik rewrites Location on its way out unless preserveLocationHeader is
+// set (doc/traefik-contract.md). A client proxying the denial (the touchscreen
+// supervisor's /snapshot) reads this header and chooses where the browser
+// goes. The page at LoginPath is served on this gate's own router, so the
+// header names a page that needs no policy entry and no session.
+const HeaderReauth = "X-Aivan-Reauth"
+
 // deny401 is the single writer of the 401 response. Every reason goes through
 // it so the response cannot drift between reasons (S14).
 func (g *Gate) deny401(w http.ResponseWriter, r *http.Request, f forwarded, reason Reason) {
@@ -533,6 +701,7 @@ func (g *Gate) deny401(w http.ResponseWriter, r *http.Request, f forwarded, reas
 	h.Set("WWW-Authenticate", "Aivan")
 	h.Set("Content-Type", "text/plain; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
+	h.Set(HeaderReauth, LoginPath+"?rd="+url.QueryEscape(f.Target))
 	g.decide.write(r, decision{RequestID: reqid.From(r.Context()), Host: f.Host, Method: f.Method,
 		Allow: false, Reason: reason, Status: http.StatusUnauthorized})
 	w.WriteHeader(http.StatusUnauthorized)

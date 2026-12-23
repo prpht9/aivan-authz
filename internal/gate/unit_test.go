@@ -421,6 +421,223 @@ func TestVerifyRefusesWithoutForwardedHeaders(t *testing.T) {
 	}
 }
 
+// unitTable is a policy with one gated, one admin and one public route. It is
+// what the unit tests decide against; the integration tests' testTable is the
+// same shape in package gate_test.
+func unitTable() *policy.Table {
+	tbl, err := policy.New(map[string]policy.Host{
+		"aivan-hud.home.arpa": {
+			Routes: []policy.Route{
+				{Prefix: policy.EnrollmentPrefix, Class: policy.ClassEnrollment},
+				{Prefix: "/", Class: policy.ClassAuthenticated},
+				{Prefix: "/admin", Class: policy.ClassAdmin},
+				{Prefix: "/open", Class: policy.ClassPublic},
+			},
+		},
+	})
+	if err != nil {
+		panic("gate: unit policy: " + err.Error())
+	}
+	return tbl
+}
+
+// newUnitGate builds a Gate that never reaches a database: the tests that use
+// it are answered before a query is made. It is a Gate literal, not gate.New,
+// because New validates a pool and these cases need none.
+func newUnitGate() *Gate {
+	g := &Gate{
+		table: unitTable(),
+		log:   slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+	}
+	g.decide = decisionLogger{log: g.log}
+	return g
+}
+
+// forwardHeaders sets the four headers Traefik puts on a gated request.
+func forwardHeaders(req *http.Request, method, target string) {
+	req.Header.Set("X-Forwarded-Method", method)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-Host", "aivan-hud.home.arpa")
+	req.Header.Set("X-Forwarded-Uri", target)
+}
+
+// TestDeny401NamesTheReauthPage: a 401 carries X-Aivan-Reauth, the gate's login
+// page with the refused target as its rd, so a caller reads where to send the
+// browser without parsing the body. The request here is a proof refused on its
+// shape, which reaches deny401 without a database row; a lapsed session cookie
+// is the same writer and the integration suite's case.
+func TestDeny401NamesTheReauthPage(t *testing.T) {
+	const target = "/panel?tab=1"
+	want := "/__aivan/login?rd=%2Fpanel%3Ftab%3D1"
+
+	req := httptest.NewRequest(http.MethodGet, "/__aivan/verify", nil)
+	forwardHeaders(req, http.MethodGet, target)
+	req.Header.Set(HeaderDevice, "3f2504e0-4f89-41d3-9a0c-0305e82c3301")
+	rec := httptest.NewRecorder()
+	newUnitGate().Verify(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401 (%q)", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get(HeaderReauth); got != want {
+		t.Fatalf("%s = %q, want %q", HeaderReauth, got, want)
+	}
+	if got := rec.Body.String(); got != denialBody {
+		t.Fatalf("body = %q, want the constant denial", got)
+	}
+}
+
+// TestDeny401HeaderIsEveryReason: the header is the login page and the target,
+// not the reason, so two different refusals carry the same value and the 401
+// is not an oracle (S14). A malformed nonce and a malformed signature both name
+// the same URL for the same target.
+func TestDeny401HeaderIsEveryReason(t *testing.T) {
+	const target = "/admin"
+	want := "/__aivan/login?rd=%2Fadmin"
+
+	badNonce := httptest.NewRequest(http.MethodGet, "/__aivan/verify", nil)
+	forwardHeaders(badNonce, http.MethodGet, target)
+	badNonce.Header.Set(HeaderDevice, "3f2504e0-4f89-41d3-9a0c-0305e82c3301")
+	badNonce.Header.Set(HeaderNonce, "!!!")
+	badNonce.Header.Set(HeaderSignature, "AAAA")
+	badNonce.Header.Set(HeaderTimestamp, "1")
+	rec := httptest.NewRecorder()
+	newUnitGate().Verify(rec, badNonce)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad nonce status = %d, want 401", rec.Code)
+	}
+	if got := rec.Header().Get(HeaderReauth); got != want {
+		t.Fatalf("bad nonce %s = %q, want %q", HeaderReauth, got, want)
+	}
+
+	badSignature := httptest.NewRequest(http.MethodGet, "/__aivan/verify", nil)
+	forwardHeaders(badSignature, http.MethodGet, target)
+	badSignature.Header.Set(HeaderDevice, "3f2504e0-4f89-41d3-9a0c-0305e82c3301")
+	badSignature.Header.Set(HeaderNonce, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+	badSignature.Header.Set(HeaderSignature, "!!!")
+	badSignature.Header.Set(HeaderTimestamp, "1")
+	rec = httptest.NewRecorder()
+	newUnitGate().Verify(rec, badSignature)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad signature status = %d, want 401", rec.Code)
+	}
+	if got := rec.Header().Get(HeaderReauth); got != want {
+		t.Fatalf("bad signature %s = %q, want %q", HeaderReauth, got, want)
+	}
+}
+
+// TestDenyNoProofRedirectHasNoReauthHeader: an HTML navigation gets a 302 whose
+// Location is the same login URL, so the header would be a second spelling of
+// one destination. A non-GET is the 401 and carries the header.
+func TestDenyNoProofRedirectHasNoReauthHeader(t *testing.T) {
+	const target = "/admin"
+	want := "/__aivan/login?rd=%2Fadmin"
+
+	get := httptest.NewRequest(http.MethodGet, "/__aivan/verify", nil)
+	forwardHeaders(get, http.MethodGet, target)
+	get.Header.Set("Accept", "text/html,application/xhtml+xml")
+	rec := httptest.NewRecorder()
+	newUnitGate().Verify(rec, get)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("GET Accept text/html status = %d, want 302", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != want {
+		t.Fatalf("Location = %q, want %q", got, want)
+	}
+	if got := rec.Header().Get(HeaderReauth); got != "" {
+		t.Fatalf("302 carried %s = %q", HeaderReauth, got)
+	}
+
+	post := httptest.NewRequest(http.MethodPost, "/__aivan/verify", nil)
+	forwardHeaders(post, http.MethodPost, target)
+	post.Header.Set("Accept", "text/html")
+	rec = httptest.NewRecorder()
+	newUnitGate().Verify(rec, post)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST status = %d, want 401", rec.Code)
+	}
+	if got := rec.Header().Get(HeaderReauth); got != want {
+		t.Fatalf("POST %s = %q, want %q", HeaderReauth, got, want)
+	}
+}
+
+// TestRefuseHasNoReauthHeader: a 403 is a refusal that is not about the
+// credential (an unknown host here). The login page would not fix it, so it is
+// not offered.
+func TestRefuseHasNoReauthHeader(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/__aivan/verify", nil)
+	forwardHeaders(req, http.MethodGet, "/admin")
+	req.Header.Set("X-Forwarded-Host", "evil.example")
+	rec := httptest.NewRecorder()
+	newUnitGate().Verify(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	if got := rec.Header().Get(HeaderReauth); got != "" {
+		t.Fatalf("403 carried %s = %q", HeaderReauth, got)
+	}
+}
+
+// TestCheckIsGETAndJSON: the read-only decision is GET (or HEAD) and answers
+// with the whole body as JSON. A POST is a 405.
+func TestCheckIsGETAndJSON(t *testing.T) {
+	g := newUnitGate()
+
+	req := httptest.NewRequest(http.MethodGet, CheckPath, nil)
+	forwardHeaders(req, http.MethodGet, "/panel")
+	rec := httptest.NewRecorder()
+	g.Check(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET status = %d %q, want 200", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	var got struct {
+		Allowed bool   `json:"allowed"`
+		Reason  string `json:"reason"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("check body %q: %v", rec.Body.String(), err)
+	}
+	if got.Allowed || got.Reason == "" {
+		t.Fatalf("check body = %+v, want a refusal with a reason", got)
+	}
+
+	post := httptest.NewRequest(http.MethodPost, CheckPath, nil)
+	rec = httptest.NewRecorder()
+	g.Check(rec, post)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST status = %d, want 405", rec.Code)
+	}
+	if got := rec.Header().Get("Allow"); got != http.MethodGet {
+		t.Fatalf("Allow = %q, want %q", got, http.MethodGet)
+	}
+}
+
+// TestCheckPublicRouteIsAllowed: a public route is allowed and says so, which
+// is what a router asks before it serves the page without a hop.
+func TestCheckPublicRouteIsAllowed(t *testing.T) {
+	g := newUnitGate()
+	req := httptest.NewRequest(http.MethodGet, CheckPath, nil)
+	forwardHeaders(req, http.MethodGet, "/open/thing")
+	rec := httptest.NewRecorder()
+	g.Check(rec, req)
+	var got struct {
+		Allowed bool   `json:"allowed"`
+		Reason  string `json:"reason"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("check body %q: %v", rec.Body.String(), err)
+	}
+	if !got.Allowed || got.Reason != string(ReasonPublicRoute) {
+		t.Fatalf("check of a public path = %+v, want allowed/public_route", got)
+	}
+}
+
 func formatID(id [16]byte) string { return proof.FormatDeviceID(id) }
 
 func parseCIDR(s string) (net.IP, *net.IPNet, error) { return net.ParseCIDR(s) }

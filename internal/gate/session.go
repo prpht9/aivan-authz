@@ -387,6 +387,27 @@ func (g *Gate) readSession(ctx context.Context, token, origin string) (sessionRo
 	return row, nil
 }
 
+// readDevice is VerifySQL's row without the consume, for the read-only Decide.
+// It answers with errNoNonce for a nonce this device has no use for, the same
+// error the consume returns for one, so the two callers share a reason.
+func (g *Gate) readDevice(ctx context.Context, nonceHash [32]byte, deviceID [16]byte) (verifyRow, error) {
+	var row verifyRow
+	err := g.pool.QueryRow(ctx, store.StmtDeviceProbe, nonceHash[:], deviceID).Scan(
+		&row.id, &row.publicKey, &row.alg, &row.kind, &row.state, &row.revokedAt, &row.userID,
+		&row.origin, &row.username, &row.userActive, &row.issuedAt, &row.roles,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return row, errNoNonce
+	}
+	if err != nil {
+		return row, err
+	}
+	if row.roles == nil {
+		row.roles = []string{}
+	}
+	return row, nil
+}
+
 // verifySession is the cookie half of the decision. It runs the same policy
 // evaluation as the proof path, plus the CSRF rule that only a cookie needs.
 func (g *Gate) verifySession(w http.ResponseWriter, r *http.Request, f forwarded, m policy.Match, token string) {
