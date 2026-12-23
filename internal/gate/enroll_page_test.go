@@ -77,6 +77,19 @@ func TestReservedKeyIsTheCLIs(t *testing.T) {
 	}
 }
 
+// TestPageClaimsOnItsOwnWhenAsked: aivan-touchscreen's headless run loads the
+// page with ?code= and &auto=1, so nobody presses Enroll. The page submits
+// the prefilled form itself; a page a person opened still waits for them.
+func TestPageClaimsOnItsOwnWhenAsked(t *testing.T) {
+	js := enrollScript(t)
+	if !strings.Contains(js, "params.get('auto') === '1' && els.code.value") {
+		t.Error("app.js does not auto-submit a prefilled code when auto=1 is set")
+	}
+	if !strings.Contains(js, "els.form.requestSubmit()") {
+		t.Error("app.js does not submit the form from the hidden page")
+	}
+}
+
 // TestPageClaimsTheKindItWasGiven keeps the fallback honest: a kind the page
 // does not know is never sent.
 func TestPageClaimsTheKindItWasGiven(t *testing.T) {

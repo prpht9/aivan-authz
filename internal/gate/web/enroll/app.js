@@ -394,8 +394,8 @@ async function main() {
           kind,
         });
         // A program reads the result before it navigates; the redirect is for
-        // a person, and a hidden tab is allowed to stay on the page.
-        if (!document.hidden) location.replace(target);
+        // a person, and a hidden or auto=1 run is allowed to stay on the page.
+        if (!document.hidden && params.get('auto') !== '1') location.replace(target);
         return;
       }
 
@@ -432,6 +432,14 @@ async function main() {
   });
 
   els.code.focus();
+
+  // A program's headless run loads this page with ?code= and &auto=1: nobody
+  // is there to press Enroll, so the page claims on its own. A person at a
+  // visible page, or a phone opening a scanned square, still fills the field
+  // in and presses the button.
+  if (params.get('auto') === '1' && els.code.value) {
+    els.form.requestSubmit();
+  }
 }
 
 main();

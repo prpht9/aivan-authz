@@ -43,7 +43,9 @@ Two shapes are supported. Either one ends in the same claim.
 page reads `?code=`, fills the field, and scrubs the code out of the address
 bar. This needs no app code at all beyond opening the URL. It enrolls the
 *browser*, not the phone, so it is the wrong shape for a phone that wants its
-own device row.
+own device row. A program that opens the URL with `&auto=1` (the touchscreen's
+`enroll` headless run) gets the page claiming on its own and skipping the
+redirect; a person's page waits for the button.
 
 **Claim it from the app.** This is the one that gives the phone a `phone` device
 row. The URL is parsed, and the app posts the five-field claim itself:
