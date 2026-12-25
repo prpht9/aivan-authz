@@ -7,7 +7,9 @@ it must have extremely low latency, read-only access to the data and be hardened
 Start with `README.md`, then `doc/schema-handover.md`. The short version: this
 project keeps the algorithm (canonical strings, signatures, policy, the verify
 path) and gives up the schema and the administration. The schema lives in
-`aivan-hud/db/migration/`.
+`aivan-hud/db/migration/`. Only the tables the gate needs or must be denied
+belong in the `authz` schema; HUD preferences and other non-identity state
+belong in `public` (`public.panel_settings` is the precedent).
 
 ## The database connection
 
